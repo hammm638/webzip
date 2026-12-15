@@ -44,6 +44,18 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Check Available Secrets
+        id: secret_check
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$RELEASE_KEYSTORE_PASSWORD" ]; then
+            echo "has_release_keystore=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_release_keystore=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Validate Inputs and Compute Package Name
         run: |
           set -e
@@ -847,18 +859,22 @@ jobs:
           EOF
 
       - name: Setup Signing Keystore (Persistent)
-        if: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' && secrets.RELEASE_KEYSTORE_PASSWORD != '' }}
+        if: steps.secret_check.outputs.has_release_keystore == 'true'
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEYSTORE_ALIAS: ${{ secrets.RELEASE_KEYSTORE_ALIAS }}
         run: |
           set -e
-          echo "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" | base64 -d > web2apk-project/release.jks
-          echo "KS_PASS=${{ secrets.RELEASE_KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
-          ALIAS="${{ secrets.RELEASE_KEYSTORE_ALIAS }}"
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > web2apk-project/release.jks
+          echo "KS_PASS=$RELEASE_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          ALIAS="$RELEASE_KEYSTORE_ALIAS"
           if [ -z "$ALIAS" ]; then ALIAS="web2apk"; fi
           echo "KS_ALIAS=$ALIAS" >> "$GITHUB_ENV"
           echo "✅ Memakai keystore signing permanen dari secret. APK bisa update tanpa uninstall selama nama app sama."
 
       - name: Generate Temporary Signing Keystore (Fallback)
-        if: ${{ secrets.RELEASE_KEYSTORE_BASE64 == '' || secrets.RELEASE_KEYSTORE_PASSWORD == '' }}
+        if: steps.secret_check.outputs.has_release_keystore == 'false'
         run: |
           set -e
           KS_PASS="$(openssl rand -hex 16)"
@@ -914,7 +930,7 @@ jobs:
           echo "Website: $WEB_URL"
           echo "Package: $PACKAGE_NAME"
           echo "Media permission (camera/mic/lokasi): $ENABLE_MEDIA_PERMISSION"
-          if [ -n "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" ] && [ -n "${{ secrets.RELEASE_KEYSTORE_PASSWORD }}" ]; then
+          if [ "${{ steps.secret_check.outputs.has_release_keystore }}" = "true" ]; then
             echo "Signing: PERMANEN (dari secret)"
           else
             echo "Signing: SEMENTARA (tiap build beda, tidak bisa update tanpa uninstall)"
