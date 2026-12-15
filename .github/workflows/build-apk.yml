@@ -28,6 +28,10 @@ on:
       - 'android/**'
       - 'assets/**'
 
+concurrency:
+  group: flutter-build-${{ github.event.inputs.release_tag || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: Build Flutter App
@@ -45,78 +49,80 @@ jobs:
         if: github.event.inputs.release_tag != ''
         run: |
           echo "📥 Mendownload project dari release: ${{ github.event.inputs.release_tag }}"
-          
+
           # TUNGGU dulu 15 detik untuk memastikan release sudah siap
           echo "⏳ Menunggu 15 detik untuk memastikan release siap..."
           sleep 15
-          
-          # Get release info dengan RETRY
+
+          # Get release info dengan RETRY + exponential backoff
           MAX_RETRY=5
           RETRY=0
           ASSET_URL=""
-          
+
           while [ $RETRY -lt $MAX_RETRY ]; do
             echo "🔍 Attempt $((RETRY+1))/$MAX_RETRY: Mencari release..."
-            
+
             # Get release by tag
             RELEASE_RESPONSE=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
               "https://api.github.com/repos/${{ github.repository }}/releases/tags/${{ github.event.inputs.release_tag }}")
-            
+
             # Cek apakah release ada
             RELEASE_ID=$(echo "$RELEASE_RESPONSE" | jq -r '.id')
-            
+
             if [ "$RELEASE_ID" != "null" ] && [ -n "$RELEASE_ID" ]; then
               echo "✅ Release ditemukan! ID: $RELEASE_ID"
-              
+
               # Get asset URL
               ASSET_URL=$(echo "$RELEASE_RESPONSE" | jq -r '.assets[0].browser_download_url')
-              
+
               if [ "$ASSET_URL" != "null" ] && [ -n "$ASSET_URL" ]; then
                 echo "✅ Asset ditemukan: $ASSET_URL"
                 break
               else
-                echo "⚠️ Release ada tapi asset belum siap, tunggu 10 detik..."
-                sleep 10
+                WAIT=$(( (RETRY+1) * (RETRY+1) * 2 ))
+                echo "⚠️ Release ada tapi asset belum siap, tunggu ${WAIT} detik (exponential backoff)..."
+                sleep "$WAIT"
               fi
             else
-              echo "⚠️ Release belum ditemukan, tunggu 10 detik..."
-              sleep 10
+              WAIT=$(( (RETRY+1) * (RETRY+1) * 2 ))
+              echo "⚠️ Release belum ditemukan, tunggu ${WAIT} detik..."
+              sleep "$WAIT"
             fi
-            
+
             RETRY=$((RETRY+1))
           done
-          
+
           if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
             echo "❌ Gagal mendapatkan asset setelah $MAX_RETRY kali percobaan!"
             echo "Release response:"
             echo "$RELEASE_RESPONSE" | jq '.'
-            
+
             # Coba list semua release
             echo ""
             echo "📋 Daftar release yang ada:"
             curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
               "https://api.github.com/repos/${{ github.repository }}/releases?per_page=5" | \
               jq '.[].tag_name'
-            
+
             exit 1
           fi
-          
+
           echo "📦 Download dari: $ASSET_URL"
           curl -L -o project.zip "$ASSET_URL"
-          
+
           # Cek file
           if [ ! -f project.zip ]; then
             echo "❌ File ZIP gagal didownload!"
             exit 1
           fi
-          
+
           echo "📏 Size: $(du -h project.zip | cut -f1)"
-          
+
           # Ekstrak ZIP
           echo "📂 Mengekstrak ZIP..."
           mkdir -p project_extracted
           unzip -o project.zip -d project_extracted/
-          
+
           # Cari pubspec.yaml
           if [ -f "project_extracted/pubspec.yaml" ]; then
             echo "✅ pubspec.yaml ditemukan di root ZIP"
@@ -126,7 +132,7 @@ jobs:
             # Cari di subfolder
             echo "🔍 Mencari pubspec.yaml di subfolder..."
             SUBFOLDER=$(find project_extracted -name "pubspec.yaml" -not -path "*/.*" | head -1)
-            
+
             if [ -n "$SUBFOLDER" ]; then
               PROJECT_DIR=$(dirname "$SUBFOLDER")
               echo "✅ pubspec.yaml ditemukan di: $PROJECT_DIR"
@@ -139,10 +145,10 @@ jobs:
               exit 1
             fi
           fi
-          
+
           # Cleanup
           rm -rf project_extracted project.zip
-          
+
           echo "✅ Project siap:"
           echo "---"
           ls -la
@@ -237,6 +243,27 @@ jobs:
           echo "✅ Project Flutter siap dibuild."
 
       # ============================================
+      # 🔥 FIREBASE google-services.json (opsional)
+      # ============================================
+      - name: Setup Firebase google-services.json (optional)
+        if: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 != '' }}
+        run: |
+          set -e
+          mkdir -p android/app
+          echo "${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}" | base64 -d > android/app/google-services.json
+          echo "✅ google-services.json terpasang dari secret GOOGLE_SERVICES_JSON_BASE64."
+
+      - name: Firebase google-services.json Not Configured (info)
+        if: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 == '' }}
+        run: |
+          if grep -rq "google-services\|firebase" pubspec.yaml 2>/dev/null; then
+            echo "⚠️ Project ini sepertinya memakai Firebase tapi secret GOOGLE_SERVICES_JSON_BASE64 belum diisi."
+            echo "⚠️ Build bisa gagal di step compile Android kalau plugin Firebase butuh google-services.json."
+          else
+            echo "ℹ️ Tidak ada indikasi Firebase, dilewati."
+          fi
+
+      # ============================================
       # 🧠 GRADLE MEMORY & ANDROIDX STABILITY
       # ============================================
       - name: Stabilize Gradle
@@ -261,6 +288,16 @@ jobs:
           echo "=== Gradle properties ==="
           cat android/gradle.properties
 
+      - name: Cache Gradle Dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
       # ============================================
       # 🎨 REGENERATE LAUNCHER ICONS (FIX UTAMA)
       # ============================================
@@ -269,13 +306,13 @@ jobs:
           echo "=========================================="
           echo "=== REGENERATING LAUNCHER ICONS ==="
           echo "=========================================="
-          
+
           # Install ImageMagick
           if ! command -v convert >/dev/null 2>&1; then
             echo "📦 Installing ImageMagick..."
             sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick
           fi
-          
+
           # Cari file icon sumber
           SOURCE_ICON=""
           if [ -f "assets/icon/icon.jpg" ]; then
@@ -285,53 +322,53 @@ jobs:
           elif [ -f "assets/icon/icon.webp" ]; then
             SOURCE_ICON="assets/icon/icon.webp"
           fi
-          
+
           if [ -n "$SOURCE_ICON" ]; then
             echo "✅ Source icon found: $SOURCE_ICON"
-            
+
             # Hapus SEMUA ic_launcher yang ada
             echo "🗑️ Removing all existing ic_launcher files..."
             find android/app/src/main/res -name "ic_launcher*" -type f -delete
-            
+
             # Buat icon untuk setiap density
             echo "🎨 Creating icons for all densities..."
-            
+
             # mdpi (48x48)
             mkdir -p android/app/src/main/res/mipmap-mdpi
             convert "$SOURCE_ICON" -resize 48x48 -gravity center -extent 48x48 android/app/src/main/res/mipmap-mdpi/ic_launcher.png
             echo "  ✅ mipmap-mdpi/ic_launcher.png (48x48)"
-            
+
             # hdpi (72x72)
             mkdir -p android/app/src/main/res/mipmap-hdpi
             convert "$SOURCE_ICON" -resize 72x72 -gravity center -extent 72x72 android/app/src/main/res/mipmap-hdpi/ic_launcher.png
             echo "  ✅ mipmap-hdpi/ic_launcher.png (72x72)"
-            
+
             # xhdpi (96x96)
             mkdir -p android/app/src/main/res/mipmap-xhdpi
             convert "$SOURCE_ICON" -resize 96x96 -gravity center -extent 96x96 android/app/src/main/res/mipmap-xhdpi/ic_launcher.png
             echo "  ✅ mipmap-xhdpi/ic_launcher.png (96x96)"
-            
+
             # xxhdpi (144x144)
             mkdir -p android/app/src/main/res/mipmap-xxhdpi
             convert "$SOURCE_ICON" -resize 144x144 -gravity center -extent 144x144 android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png
             echo "  ✅ mipmap-xxhdpi/ic_launcher.png (144x144)"
-            
+
             # xxxhdpi (192x192)
             mkdir -p android/app/src/main/res/mipmap-xxxhdpi
             convert "$SOURCE_ICON" -resize 192x192 -gravity center -extent 192x192 android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
             echo "  ✅ mipmap-xxxhdpi/ic_launcher.png (192x192)"
-            
+
             # Buat juga adaptive icon untuk Android 8+ (mipmap-anydpi-v26)
             echo "🎨 Creating adaptive icon (Android 8+)..."
             mkdir -p android/app/src/main/res/mipmap-anydpi-v26
-            
+
             # Background layer (108x108)
             mkdir -p android/app/src/main/res/drawable
             convert "$SOURCE_ICON" -resize 108x108 -gravity center -extent 108x108 android/app/src/main/res/mipmap-xxhdpi/ic_launcher_background.png
-            
+
             # Foreground layer (108x108 dengan padding 25%)
             convert "$SOURCE_ICON" -resize 72x72 -gravity center -extent 108x108 android/app/src/main/res/mipmap-xxhdpi/ic_launcher_foreground.png
-            
+
             cat > android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml << 'XMLEOF'
           <?xml version="1.0" encoding="utf-8"?>
           <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
@@ -340,10 +377,10 @@ jobs:
           </adaptive-icon>
           XMLEOF
             echo "  ✅ mipmap-anydpi-v26/ic_launcher.xml"
-            
+
           else
             echo "⚠️ No source icon found, creating placeholder icons..."
-            
+
             # Buat placeholder icon sederhana (warna solid biru)
             for density in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
               case $density in
@@ -353,19 +390,19 @@ jobs:
                 xxhdpi) SIZE="144x144" ;;
                 xxxhdpi) SIZE="192x192" ;;
               esac
-              
+
               OUTPUT_DIR="android/app/src/main/res/mipmap-${density}"
               mkdir -p "$OUTPUT_DIR"
-              
+
               convert -size "$SIZE" xc:'#2196F3' \
                 -fill white -gravity center -pointsize 24 \
                 -annotate 0 "App" \
                 "$OUTPUT_DIR/ic_launcher.png"
-              
+
               echo "  ✅ Placeholder: mipmap-${density}/ic_launcher.png (${SIZE})"
             done
           fi
-          
+
           echo ""
           echo "=== ICON REGENERATION COMPLETE ==="
           echo "Files created:"
@@ -379,7 +416,7 @@ jobs:
           echo "=========================================="
           echo "=== CLEANING ICON RESOURCES ==="
           echo "=========================================="
-          
+
           # Hapus SEMUA file ic_launcher selain PNG
           echo "🗑️ Removing non-PNG icon files..."
           find android/app/src/main/res -type f \( \
@@ -395,15 +432,15 @@ jobs:
             -name "ic_launcher_background.jpg" -o \
             -name "ic_launcher_background.webp" \
           \) -delete 2>/dev/null || true
-          
+
           # Hapus file ukuran 0 byte
           echo "🗑️ Removing 0-byte icon files..."
           find android/app/src/main/res -name "ic_launcher*" -type f -size 0 -delete 2>/dev/null || true
-          
+
           echo ""
           echo "=== REMAINING ICON FILES ==="
           find android/app/src/main/res -name "ic_launcher*" -type f -exec ls -lh {} \; | sort
-          
+
           echo ""
           echo "✅ Icon cleanup complete"
 
@@ -415,9 +452,9 @@ jobs:
           echo "=========================================="
           echo "=== VALIDATING ANDROID RESOURCES ==="
           echo "=========================================="
-          
+
           ERROR_FOUND=0
-          
+
           for png in $(find android/app/src/main/res -name "*.png" -type f); do
             # Cek ukuran file (harus > 0)
             SIZE=$(stat -c%s "$png" 2>/dev/null || echo 0)
@@ -427,7 +464,7 @@ jobs:
               rm -f "$png"
               continue
             fi
-            
+
             # Coba validasi PNG dengan identify
             if command -v identify >/dev/null 2>&1; then
               if identify "$png" >/dev/null 2>&1; then
@@ -436,7 +473,7 @@ jobs:
               else
                 echo "❌ CORRUPT PNG: $png"
                 ERROR_FOUND=1
-                
+
                 # Coba perbaiki
                 echo "  🔧 Attempting to fix..."
                 convert -size 48x48 xc:'#2196F3' "$png" 2>/dev/null || {
@@ -446,7 +483,7 @@ jobs:
               fi
             fi
           done
-          
+
           if [ $ERROR_FOUND -eq 1 ]; then
             echo ""
             echo "⚠️ Some resources were corrupt and have been fixed/removed"
@@ -455,7 +492,7 @@ jobs:
             echo ""
             echo "✅ All PNG resources are valid!"
           fi
-          
+
           # Final check: pastikan minimal ada ic_launcher.png untuk setiap density
           echo ""
           echo "=== FINAL CHECK: Required icons ==="
@@ -469,7 +506,7 @@ jobs:
               ERROR_FOUND=1
             fi
           done
-          
+
           if [ $ERROR_FOUND -eq 1 ]; then
             echo ""
             echo "❌ VALIDATION FAILED - Some required icons are missing!"
@@ -479,24 +516,71 @@ jobs:
             echo "✅ VALIDATION PASSED - All resources are ready!"
           fi
 
-      # PERBAIKAN: Menghapus import R yang menyebabkan error dan memastikan Namespace benar
-      - name: Fix Java and Namespace
+      # ============================================
+      # 🔧 FIX JAVA SELF-IMPORT & NAMESPACE (generik, auto-detect)
+      # Pengganti versi lama yang hardcode ke com.nullx.pp
+      # ============================================
+      - name: 🔧 Fix Java Self-Imports and Namespace
         run: |
-          # Hapus import R karena jika package sama, import tidak diperlukan
-          FILE_PATH="android/app/src/main/java/com/nullx/pp/SpyService.java"
-          if [ -f "$FILE_PATH" ]; then
-            sed -i '/import com.nullx.pp.R;/d' "$FILE_PATH"
-            echo "✅ Import R dihapus"
-          fi
-          
-          # Pastikan namespace terpasang agar R ter-generate
-          BUILD_GRADLE="android/app/build.gradle"
-          if [ -f "$BUILD_GRADLE" ]; then
-            if ! grep -q "namespace 'com.nullx.pp'" "$BUILD_GRADLE"; then
-              sed -i "/android {/a \    namespace 'com.nullx.pp'" "$BUILD_GRADLE"
-              echo "✅ Namespace dipaksa ke com.nullx.pp"
-            fi
-          fi
+          set -e
+          python3 - <<'PYFIX'
+          import re
+          from pathlib import Path
+
+          # Hapus self-import "import <package_sendiri>.R;" yang sering bikin error
+          # "package already contains R" - dicari otomatis di semua file, bukan path tetap.
+          for path in list(Path("android").rglob("*.java")) + list(Path("android").rglob("*.kt")):
+              try:
+                  text = path.read_text(encoding="utf-8", errors="ignore")
+              except Exception:
+                  continue
+              pkg_match = re.search(r'^package\s+([\w.]+)', text, re.MULTILINE)
+              if not pkg_match:
+                  continue
+              pkg = pkg_match.group(1).rstrip(";").strip()
+              changed = False
+              self_import_java = f"import {pkg}.R;"
+              if self_import_java in text:
+                  text = text.replace(self_import_java + "\n", "")
+                  changed = True
+              self_import_kt = f"import {pkg}.R"
+              if path.suffix == ".kt" and self_import_kt in text:
+                  text = text.replace(self_import_kt + "\n", "")
+                  changed = True
+              if changed:
+                  path.write_text(text, encoding="utf-8")
+                  print(f"✅ Self-import R dihapus di {path}")
+
+          # Pastikan namespace terpasang di build.gradle(.kts) app module.
+          # Diambil otomatis dari AndroidManifest.xml atau applicationId yang sudah ada,
+          # BUKAN nilai hardcoded, supaya cocok untuk project Flutter apapun.
+          manifest_path = Path("android/app/src/main/AndroidManifest.xml")
+          namespace = None
+          if manifest_path.exists():
+              manifest_text = manifest_path.read_text(encoding="utf-8", errors="ignore")
+              m = re.search(r'package="([\w.]+)"', manifest_text)
+              if m:
+                  namespace = m.group(1)
+
+          for gradle_name in ("android/app/build.gradle", "android/app/build.gradle.kts"):
+              gradle_path = Path(gradle_name)
+              if not gradle_path.exists():
+                  continue
+              text = gradle_path.read_text(encoding="utf-8", errors="ignore")
+              if re.search(r'^\s*namespace', text, re.MULTILINE):
+                  continue
+              app_id_match = re.search(r'applicationId\s*[= ]+["\']([\w.]+)["\']', text)
+              ns = namespace or (app_id_match.group(1) if app_id_match else None)
+              if not ns:
+                  print(f"⚠️ Tidak bisa menentukan namespace otomatis untuk {gradle_path}, dilewati.")
+                  continue
+              if gradle_path.suffix == ".kts":
+                  text = text.replace("android {", f'android {{\n    namespace = "{ns}"', 1)
+              else:
+                  text = text.replace("android {", f"android {{\n    namespace '{ns}'", 1)
+              gradle_path.write_text(text, encoding="utf-8")
+              print(f"✅ Namespace '{ns}' ditambahkan ke {gradle_path} (auto-detect)")
+          PYFIX
 
       - name: Fix Kotlin 2.2.20 Compatibility
         run: |
@@ -517,7 +601,7 @@ jobs:
       - name: 🔧 Fix minSdkVersion & AndroidManifest
         run: |
           echo "=== Fixing all gradle files ==="
-          
+
           # Fix semua build.gradle dan build.gradle.kts
           find android -name "build.gradle" -o -name "build.gradle.kts" | while read f; do
             echo "Processing: $f"
@@ -528,43 +612,43 @@ jobs:
             sed -i 's/minSdk = 21/minSdk = 23/g' "$f"
             sed -i 's/minSdk 21/minSdk 23/g' "$f"
           done
-          
+
           echo "=== All gradle files fixed ==="
           grep -r "minSdk" android/ 2>/dev/null | head -10
-          
+
           # Fix AndroidManifest.xml
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if [ -f "$MANIFEST" ]; then
             echo "=== Fixing AndroidManifest ==="
-            
+
             # Tambahkan xmlns:tools jika belum ada
             if ! grep -q "xmlns:tools" "$MANIFEST"; then
               sed -i 's/<manifest/<manifest xmlns:tools="http:\/\/schemas.android.com\/tools"/' "$MANIFEST"
               echo "✅ xmlns:tools added"
             fi
-            
+
             # Tambahkan overrideLibrary jika belum ada
             if ! grep -q "overrideLibrary" "$MANIFEST"; then
               sed -i 's/<application/<application\n        tools:overrideLibrary="com.llfbandit.record"/' "$MANIFEST"
               echo "✅ overrideLibrary added"
             fi
-            
+
             echo "--- AndroidManifest.xml ---"
             head -12 "$MANIFEST"
           fi
 
-      # PERBAIKAN: Fix compileSdk, missing assets & Java errors (AGRESIF)
-      - name: 🔧 Fix compileSdk, Assets & Java
+      # PERBAIKAN: Fix compileSdk & missing assets
+      - name: 🔧 Fix compileSdk & Assets
         run: |
           echo "=========================================="
           echo "=== FIX 1: compileSdk ke 36 ==="
           echo "=========================================="
-          
+
           # Fix semua file gradle
           find android -type f \( -name "build.gradle" -o -name "build.gradle.kts" \) | while read f; do
             echo "=== Before: $f ==="
             grep -n "compileSdk" "$f" || echo "(no compileSdk found)"
-            
+
             # Ganti semua variasi compileSdk
             sed -i 's/compileSdkVersion\s*=\?\s*35/compileSdkVersion 36/g' "$f"
             sed -i 's/compileSdkVersion\s*=\?\s*34/compileSdkVersion 36/g' "$f"
@@ -577,11 +661,11 @@ jobs:
             sed -i 's/compileSdk(33)/compileSdk(36)/g' "$f"
             sed -i 's/compileSdk\s\+35/compileSdk 36/g' "$f"
             sed -i 's/compileSdk\s\+34/compileSdk 36/g' "$f"
-            
+
             echo "=== After: $f ==="
             grep -n "compileSdk" "$f" || echo "(no compileSdk)"
           done
-          
+
           # Juga fix di android/build.gradle
           if [ -f android/build.gradle ]; then
             sed -i 's/compileSdkVersion\s*=\?\s*35/compileSdkVersion 36/g' android/build.gradle
@@ -592,7 +676,7 @@ jobs:
           echo "=========================================="
           echo "=== FIX 2: Buat folder assets ==="
           echo "=========================================="
-          
+
           # Buat folder assets yang umum
           for dir in assets assets/images assets/videos assets/audio assets/fonts assets/icons; do
             if [ ! -d "$dir" ]; then
@@ -603,7 +687,7 @@ jobs:
               echo "✅ Exists: $dir/"
             fi
           done
-          
+
           # Baca pubspec.yaml dan buat folder yang diperlukan
           if [ -f pubspec.yaml ]; then
             echo "Reading pubspec.yaml for assets..."
@@ -632,61 +716,112 @@ jobs:
             done
           fi
 
+      # ============================================
+      # 🔧 FIX JAVA INPUTTYPE (generik, cari di semua file)
+      # ============================================
+      - name: 🔧 Fix Java InputType Compatibility
+        run: |
+          set -e
+          FOUND=0
+          find android -name "*.java" -type f -exec grep -l "TYPE_NUMBER_PASSWORD" {} \; 2>/dev/null | while read -r f; do
+            echo "Fixing: $f"
+            sed -i 's/InputType\.TYPE_NUMBER_PASSWORD/(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD)/g' "$f"
+            echo "✅ Fixed: $f"
+          done
           echo ""
-          echo "=========================================="
-          echo "=== FIX 3: Java InputType ==="
-          echo "=========================================="
-          
-          # Fix Java file
-          JAVA_FILE="android/app/src/main/java/com/nullx/pp/LockOverlayService.java"
-          if [ -f "$JAVA_FILE" ]; then
-            echo "Fixing: $JAVA_FILE"
-            # Backup
-            cp "$JAVA_FILE" "$JAVA_FILE.bak"
-            
-            # Ganti TYPE_NUMBER_PASSWORD
-            sed -i 's/InputType\.TYPE_NUMBER_PASSWORD/(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD)/g' "$JAVA_FILE"
-            
-            # Verifikasi
-            if grep -q "TYPE_NUMBER_PASSWORD" "$JAVA_FILE"; then
-              echo "❌ Fix failed, masih ada TYPE_NUMBER_PASSWORD"
-              # Cara alternatif: import yang benar
-              if ! grep -q "import android.text.InputType" "$JAVA_FILE"; then
-                sed -i '1s/^/import android.text.InputType;\n/' "$JAVA_FILE"
-              fi
-              # Ganti lagi dengan cara berbeda
-              sed -i 's/InputType\.TYPE_NUMBER_PASSWORD/129/g' "$JAVA_FILE"
-              echo "✅ Fixed with numeric value 129"
-            else
-              echo "✅ TYPE_NUMBER_PASSWORD fixed"
-            fi
-          else
-            echo "⚠️ LockOverlayService.java not found, searching..."
-            find android -name "*.java" -type f | while read f; do
-              if grep -l "TYPE_NUMBER_PASSWORD" "$f" 2>/dev/null; then
-                echo "Found in: $f"
-                sed -i 's/InputType\.TYPE_NUMBER_PASSWORD/(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD)/g' "$f"
-                echo "✅ Fixed: $f"
-              fi
-            done
-          fi
-
-          echo ""
-          echo "=========================================="
-          echo "=== ALL FIXES COMPLETE ==="
-          echo "=========================================="
-          
-          # Verifikasi akhir
-          echo ""
-          echo "=== Verification ==="
-          echo "compileSdk values:"
-          grep -rn "compileSdk" android/ 2>/dev/null | grep -v ".bak" | head -10
-          echo ""
-          echo "Asset directories:"
-          ls -d assets/*/ 2>/dev/null || echo "(no asset dirs)"
-          echo ""
-          echo "TYPE_NUMBER_PASSWORD occurrences:"
+          echo "Sisa occurrence TYPE_NUMBER_PASSWORD:"
           grep -rn "TYPE_NUMBER_PASSWORD" android/ 2>/dev/null || echo "✅ None found (FIXED!)"
+
+      # ============================================
+      # ✍️ RELEASE SIGNING (persisten via secret, opsional)
+      # ============================================
+      - name: ✍️ Setup Release Signing (optional)
+        if: ${{ secrets.FLUTTER_KEYSTORE_BASE64 != '' && secrets.FLUTTER_KEYSTORE_PASSWORD != '' }}
+        run: |
+          set -e
+          echo "${{ secrets.FLUTTER_KEYSTORE_BASE64 }}" | base64 -d > android/app/upload-keystore.jks
+
+          ALIAS="${{ secrets.FLUTTER_KEYSTORE_ALIAS }}"
+          if [ -z "$ALIAS" ]; then ALIAS="upload"; fi
+          KEY_PASS="${{ secrets.FLUTTER_KEYSTORE_KEY_PASSWORD }}"
+          if [ -z "$KEY_PASS" ]; then KEY_PASS="${{ secrets.FLUTTER_KEYSTORE_PASSWORD }}"; fi
+
+          cat > android/key.properties <<EOF
+          storePassword=${{ secrets.FLUTTER_KEYSTORE_PASSWORD }}
+          keyPassword=$KEY_PASS
+          keyAlias=$ALIAS
+          storeFile=upload-keystore.jks
+          EOF
+
+          python3 - <<'PYSIGN'
+          import re
+          from pathlib import Path
+
+          gradle_path = None
+          for candidate in ("android/app/build.gradle", "android/app/build.gradle.kts"):
+              if Path(candidate).exists():
+                  gradle_path = Path(candidate)
+                  break
+
+          if gradle_path is None:
+              print("⚠️ android/app/build.gradle(.kts) tidak ditemukan, signing dilewati.")
+          elif gradle_path.suffix == ".kts":
+              print("⚠️ Proyek memakai Kotlin DSL (build.gradle.kts).")
+              print("⚠️ Signing otomatis belum didukung untuk format ini (key.properties sudah dibuat).")
+              print("⚠️ Tambahkan signingConfigs secara manual di build.gradle.kts bila perlu.")
+          else:
+              text = gradle_path.read_text(encoding="utf-8")
+              if "keystoreProperties" not in text:
+                  header = (
+                      "def keystorePropertiesFile = rootProject.file(\"key.properties\")\n"
+                      "def keystoreProperties = new Properties()\n"
+                      "if (keystorePropertiesFile.exists()) {\n"
+                      "    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))\n"
+                      "}\n\n"
+                  )
+                  text = header + text
+
+              if "signingConfigs" not in text:
+                  text = text.replace(
+                      "android {",
+                      "android {\n"
+                      "    signingConfigs {\n"
+                      "        release {\n"
+                      "            keyAlias keystoreProperties['keyAlias']\n"
+                      "            keyPassword keystoreProperties['keyPassword']\n"
+                      "            storeFile keystoreProperties['storeFile'] ? file(keystoreProperties['storeFile']) : null\n"
+                      "            storePassword keystoreProperties['storePassword']\n"
+                      "        }\n"
+                      "    }\n",
+                      1,
+                  )
+
+              if re.search(r"release\s*\{[^}]*signingConfig\s+signingConfigs\.debug", text):
+                  text = re.sub(
+                      r"(release\s*\{[^}]*signingConfig\s+signingConfigs\.)debug",
+                      r"\1release",
+                      text,
+                  )
+              elif re.search(r"buildTypes\s*\{", text) and "signingConfigs.release" not in text:
+                  text = re.sub(
+                      r"(buildTypes\s*\{\s*release\s*\{)",
+                      r"\1\n            signingConfig signingConfigs.release",
+                      text,
+                      count=1,
+                  )
+
+              gradle_path.write_text(text, encoding="utf-8")
+              print(f"✅ Release signing config ditambahkan ke {gradle_path}")
+          PYSIGN
+          echo "KS_PERSISTENT=true" >> "$GITHUB_ENV"
+
+      - name: Release Signing Not Configured (warning)
+        if: ${{ secrets.FLUTTER_KEYSTORE_BASE64 == '' || secrets.FLUTTER_KEYSTORE_PASSWORD == '' }}
+        run: |
+          echo "⚠️ Secret FLUTTER_KEYSTORE_BASE64/FLUTTER_KEYSTORE_PASSWORD belum diisi."
+          echo "⚠️ APK/AAB release akan pakai signing bawaan Flutter (debug key)."
+          echo "⚠️ JANGAN pakai hasil build ini untuk publish ke Play Store - tambahkan secret di atas dulu."
+          echo "KS_PERSISTENT=false" >> "$GITHUB_ENV"
 
       - name: Set Build Type
         id: build_info
@@ -770,6 +905,11 @@ jobs:
           echo "| Run Number | #${{ github.run_number }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Triggered By | ${{ github.event_name }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Commit | ${{ github.sha }} |" >> $GITHUB_STEP_SUMMARY
+          if [ -n "${{ secrets.FLUTTER_KEYSTORE_BASE64 }}" ] && [ -n "${{ secrets.FLUTTER_KEYSTORE_PASSWORD }}" ]; then
+            echo "| Signing | Permanen (dari secret) |" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "| Signing | Debug key bawaan Flutter (⚠️ jangan untuk Play Store) |" >> $GITHUB_STEP_SUMMARY
+          fi
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### 📦 Output" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
