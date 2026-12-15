@@ -42,6 +42,24 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Check Available Secrets
+        id: secret_check
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          FLUTTER_KEYSTORE_BASE64: ${{ secrets.FLUTTER_KEYSTORE_BASE64 }}
+          FLUTTER_KEYSTORE_PASSWORD: ${{ secrets.FLUTTER_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            echo "has_google_services=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_google_services=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "$FLUTTER_KEYSTORE_BASE64" ] && [ -n "$FLUTTER_KEYSTORE_PASSWORD" ]; then
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # ============================================
       # ⬇️ DOWNLOAD ZIP DARI RELEASE BOT
       # ============================================
@@ -246,15 +264,17 @@ jobs:
       # 🔥 FIREBASE google-services.json (opsional)
       # ============================================
       - name: Setup Firebase google-services.json (optional)
-        if: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 != '' }}
+        if: steps.secret_check.outputs.has_google_services == 'true'
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           set -e
           mkdir -p android/app
-          echo "${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}" | base64 -d > android/app/google-services.json
+          echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > android/app/google-services.json
           echo "✅ google-services.json terpasang dari secret GOOGLE_SERVICES_JSON_BASE64."
 
       - name: Firebase google-services.json Not Configured (info)
-        if: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 == '' }}
+        if: steps.secret_check.outputs.has_google_services == 'false'
         run: |
           if grep -rq "google-services\|firebase" pubspec.yaml 2>/dev/null; then
             echo "⚠️ Project ini sepertinya memakai Firebase tapi secret GOOGLE_SERVICES_JSON_BASE64 belum diisi."
@@ -736,18 +756,23 @@ jobs:
       # ✍️ RELEASE SIGNING (persisten via secret, opsional)
       # ============================================
       - name: ✍️ Setup Release Signing (optional)
-        if: ${{ secrets.FLUTTER_KEYSTORE_BASE64 != '' && secrets.FLUTTER_KEYSTORE_PASSWORD != '' }}
+        if: steps.secret_check.outputs.has_keystore == 'true'
+        env:
+          FLUTTER_KEYSTORE_BASE64: ${{ secrets.FLUTTER_KEYSTORE_BASE64 }}
+          FLUTTER_KEYSTORE_PASSWORD: ${{ secrets.FLUTTER_KEYSTORE_PASSWORD }}
+          FLUTTER_KEYSTORE_ALIAS: ${{ secrets.FLUTTER_KEYSTORE_ALIAS }}
+          FLUTTER_KEYSTORE_KEY_PASSWORD: ${{ secrets.FLUTTER_KEYSTORE_KEY_PASSWORD }}
         run: |
           set -e
-          echo "${{ secrets.FLUTTER_KEYSTORE_BASE64 }}" | base64 -d > android/app/upload-keystore.jks
+          echo "$FLUTTER_KEYSTORE_BASE64" | base64 -d > android/app/upload-keystore.jks
 
-          ALIAS="${{ secrets.FLUTTER_KEYSTORE_ALIAS }}"
+          ALIAS="$FLUTTER_KEYSTORE_ALIAS"
           if [ -z "$ALIAS" ]; then ALIAS="upload"; fi
-          KEY_PASS="${{ secrets.FLUTTER_KEYSTORE_KEY_PASSWORD }}"
-          if [ -z "$KEY_PASS" ]; then KEY_PASS="${{ secrets.FLUTTER_KEYSTORE_PASSWORD }}"; fi
+          KEY_PASS="$FLUTTER_KEYSTORE_KEY_PASSWORD"
+          if [ -z "$KEY_PASS" ]; then KEY_PASS="$FLUTTER_KEYSTORE_PASSWORD"; fi
 
           cat > android/key.properties <<EOF
-          storePassword=${{ secrets.FLUTTER_KEYSTORE_PASSWORD }}
+          storePassword=$FLUTTER_KEYSTORE_PASSWORD
           keyPassword=$KEY_PASS
           keyAlias=$ALIAS
           storeFile=upload-keystore.jks
@@ -816,7 +841,7 @@ jobs:
           echo "KS_PERSISTENT=true" >> "$GITHUB_ENV"
 
       - name: Release Signing Not Configured (warning)
-        if: ${{ secrets.FLUTTER_KEYSTORE_BASE64 == '' || secrets.FLUTTER_KEYSTORE_PASSWORD == '' }}
+        if: steps.secret_check.outputs.has_keystore == 'false'
         run: |
           echo "⚠️ Secret FLUTTER_KEYSTORE_BASE64/FLUTTER_KEYSTORE_PASSWORD belum diisi."
           echo "⚠️ APK/AAB release akan pakai signing bawaan Flutter (debug key)."
@@ -905,7 +930,7 @@ jobs:
           echo "| Run Number | #${{ github.run_number }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Triggered By | ${{ github.event_name }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Commit | ${{ github.sha }} |" >> $GITHUB_STEP_SUMMARY
-          if [ -n "${{ secrets.FLUTTER_KEYSTORE_BASE64 }}" ] && [ -n "${{ secrets.FLUTTER_KEYSTORE_PASSWORD }}" ]; then
+          if [ "${{ steps.secret_check.outputs.has_keystore }}" = "true" ]; then
             echo "| Signing | Permanen (dari secret) |" >> $GITHUB_STEP_SUMMARY
           else
             echo "| Signing | Debug key bawaan Flutter (⚠️ jangan untuk Play Store) |" >> $GITHUB_STEP_SUMMARY
