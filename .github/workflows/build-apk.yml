@@ -12,6 +12,15 @@ on:
           - apk-debug
           - apk-release
           - aab-release
+      apk_size:
+        description: 'Ukuran APK release: besar (semua HP) | kecil (arm64) | split (3 APK)'
+        required: false
+        default: 'besar'
+        type: choice
+        options:
+          - besar
+          - kecil
+          - split
       release_tag:
         description: 'Release tag dari bot Telegram'
         required: false
@@ -914,11 +923,19 @@ jobs:
 
       - name: Build APK Release
         if: steps.build_info.outputs.build_type == 'apk-release'
+        env:
+          APK_SIZE: ${{ github.event.inputs.apk_size || 'besar' }}
         run: |
+          case "$APK_SIZE" in
+            kecil) ARGS="--target-platform android-arm64 --split-per-abi" ;;
+            split) ARGS="--target-platform android-arm,android-arm64,android-x64 --split-per-abi" ;;
+            *)     ARGS="--target-platform android-arm,android-arm64,android-x64" ;;
+          esac
+          echo "Ukuran APK: $APK_SIZE"
           flutter build apk --release \
             --obfuscate \
             --split-debug-info=build/debug-info \
-            --target-platform android-arm,android-arm64,android-x64
+            $ARGS
           echo "APK Release selesai"
 
       - name: Build AAB Release
@@ -940,8 +957,13 @@ jobs:
             APK_PATH=$(find build/app/outputs/flutter-apk -name "*.apk" | head -1)
             cp "$APK_PATH" "output/${APP_NAME}_debug_${TIMESTAMP}.apk"
           elif [ "$BUILD_TYPE" = "apk-release" ]; then
-            APK_PATH=$(find build/app/outputs/flutter-apk -name "app-release.apk" | head -1)
-            cp "$APK_PATH" "output/${APP_NAME}_release_${TIMESTAMP}.apk"
+            find build/app/outputs/flutter-apk -name "app-*release.apk" | while read -r APK_PATH; do
+              ABI=$(basename "$APK_PATH" .apk)
+              ABI=${ABI#app-}
+              ABI=${ABI%release}
+              ABI=${ABI%-}
+              cp "$APK_PATH" "output/${APP_NAME}_release_${ABI:-universal}_${TIMESTAMP}.apk"
+            done
           elif [ "$BUILD_TYPE" = "aab-release" ]; then
             AAB_PATH=$(find build/app/outputs/bundle/release -name "*.aab" | head -1)
             cp "$AAB_PATH" "output/${APP_NAME}_release_${TIMESTAMP}.aab"
