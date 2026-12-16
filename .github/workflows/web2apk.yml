@@ -24,6 +24,27 @@ on:
           - 'tidak'
           - 'iya'
         default: 'tidak'
+      app_version_name:
+        description: 'Versi aplikasi (versionName), misal 1.0.0'
+        required: false
+        type: string
+        default: '1.0'
+      apk_split_abi:
+        description: 'Pisah APK per arsitektur (ukuran lebih kecil per HP) + tetap sediakan APK universal'
+        required: false
+        type: choice
+        options:
+          - 'tidak'
+          - 'iya'
+        default: 'tidak'
+      allow_mixed_content:
+        description: 'Izinkan konten HTTP di halaman HTTPS (mixed content)'
+        required: false
+        type: choice
+        options:
+          - 'iya'
+          - 'tidak'
+        default: 'iya'
 
 permissions:
   contents: read
@@ -33,6 +54,9 @@ env:
   WEB_URL: ${{ github.event.inputs.web_url }}
   ICON_URL: ${{ github.event.inputs.icon_url }}
   ENABLE_MEDIA_PERMISSION: ${{ github.event.inputs.enable_media_permission }}
+  APP_VERSION_NAME: ${{ github.event.inputs.app_version_name }}
+  APK_SPLIT_ABI: ${{ github.event.inputs.apk_split_abi }}
+  ALLOW_MIXED_CONTENT: ${{ github.event.inputs.allow_mixed_content }}
 
 jobs:
   build:
@@ -231,10 +255,15 @@ jobs:
           import android.graphics.PorterDuff;
           import android.graphics.drawable.GradientDrawable;
           import android.net.ConnectivityManager;
+          import android.net.Network;
+          import android.net.NetworkCapabilities;
           import android.net.NetworkInfo;
+          import android.net.NetworkRequest;
           import android.net.Uri;
           import android.os.Bundle;
           import android.os.Environment;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.view.Gravity;
           import android.view.View;
           import android.view.ViewGroup;
@@ -281,8 +310,14 @@ jobs:
               private ValueCallback<Uri[]> filePathCallback;
               private PermissionRequest pendingPermissionRequest;
               private boolean splashHidden = false;
+              private long splashStartTime = 0L;
+              private long lastBackPressTime = 0L;
+              private ConnectivityManager.NetworkCallback networkCallback;
+              private final Handler mainHandler = new Handler(Looper.getMainLooper());
               private static final int FILE_CHOOSER_REQUEST = 1001;
               private static final int MEDIA_PERMISSION_REQUEST = 2001;
+              private static final long MIN_SPLASH_MS = 700;
+              private static final long BACK_PRESS_EXIT_INTERVAL_MS = 2000;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
@@ -319,7 +354,7 @@ jobs:
                   settings.setBuiltInZoomControls(true);
                   settings.setDisplayZoomControls(false);
                   settings.setCacheMode(WebSettings.LOAD_DEFAULT);
-                  settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                  settings.setMixedContentMode(__MIXED_CONTENT_MODE__);
                   settings.setGeolocationEnabled(true);
                   settings.setMediaPlaybackRequiresUserGesture(false);
 
@@ -505,6 +540,32 @@ jobs:
                   });
 
                   loadWithConnectivityCheck();
+                  registerNetworkCallback();
+              }
+
+              private void registerNetworkCallback() {
+                  ConnectivityManager cm =
+                      (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                  if (cm == null) return;
+                  NetworkRequest request = new NetworkRequest.Builder()
+                      .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                      .build();
+                  networkCallback = new ConnectivityManager.NetworkCallback() {
+                      @Override
+                      public void onAvailable(Network network) {
+                          runOnUiThread(() -> {
+                              if (offlineLayout.getVisibility() == View.VISIBLE) {
+                                  loadWithConnectivityCheck();
+                              }
+                          });
+                      }
+                  };
+                  try {
+                      cm.registerNetworkCallback(request, networkCallback);
+                  } catch (Exception e) {
+                      // Auto-retry koneksi tidak tersedia di beberapa device, tidak fatal.
+                      networkCallback = null;
+                  }
               }
 
               private void buildSplashLayout() {
@@ -592,12 +653,24 @@ jobs:
 
               private void showSplash() {
                   splashHidden = false;
+                  splashStartTime = System.currentTimeMillis();
                   splashLayout.animate().cancel();
                   splashLayout.setAlpha(1f);
                   splashLayout.setVisibility(View.VISIBLE);
               }
 
               private void hideSplash() {
+                  if (splashHidden) return;
+                  long elapsed = System.currentTimeMillis() - splashStartTime;
+                  long remaining = MIN_SPLASH_MS - elapsed;
+                  if (remaining > 0) {
+                      mainHandler.postDelayed(this::doHideSplash, remaining);
+                  } else {
+                      doHideSplash();
+                  }
+              }
+
+              private void doHideSplash() {
                   if (splashHidden) return;
                   splashHidden = true;
                   splashLayout.animate()
@@ -719,8 +792,14 @@ jobs:
               public void onBackPressed() {
                   if (webView != null && webView.canGoBack()) {
                       webView.goBack();
-                  } else {
+                      return;
+                  }
+                  long now = System.currentTimeMillis();
+                  if (now - lastBackPressTime < BACK_PRESS_EXIT_INTERVAL_MS) {
                       super.onBackPressed();
+                  } else {
+                      lastBackPressTime = now;
+                      Toast.makeText(this, "Tekan sekali lagi untuk keluar", Toast.LENGTH_SHORT).show();
                   }
               }
 
@@ -730,6 +809,18 @@ jobs:
                       filePathCallback.onReceiveValue(null);
                       filePathCallback = null;
                   }
+                  if (networkCallback != null) {
+                      ConnectivityManager cm =
+                          (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                      if (cm != null) {
+                          try {
+                              cm.unregisterNetworkCallback(networkCallback);
+                          } catch (Exception ignored) {
+                              // sudah tidak terdaftar, aman diabaikan
+                          }
+                      }
+                      networkCallback = null;
+                  }
                   if (webView != null) {
                       webView.destroy();
                       webView = null;
@@ -738,7 +829,13 @@ jobs:
               }
           }
           """
-          java = java.replace("__URL__", java_url)
+          allow_mixed = os.environ.get("ALLOW_MIXED_CONTENT", "iya").strip().lower() == "iya"
+          mixed_content_mode = (
+              "WebSettings.MIXED_CONTENT_ALWAYS_ALLOW" if allow_mixed
+              else "WebSettings.MIXED_CONTENT_NEVER_ALLOW"
+          )
+          java = java.replace("__URL__", java_url).replace(
+              "__MIXED_CONTENT_MODE__", mixed_content_mode)
           Path("web2apk-project/app/src/main/java/com/web2apk/app/MainActivity.java").write_text(
               java, encoding="utf-8")
           PYGEN
@@ -781,7 +878,7 @@ jobs:
                   minSdk 21
                   targetSdk 34
                   versionCode Integer.parseInt(System.getenv("GITHUB_RUN_NUMBER") ?: "1")
-                  versionName "1.0"
+                  versionName System.getenv("APP_VERSION_NAME") ?: "1.0"
               }
               signingConfigs {
                   release {
@@ -789,6 +886,14 @@ jobs:
                       storePassword System.getenv("KS_PASS")
                       keyAlias System.getenv("KS_ALIAS")
                       keyPassword System.getenv("KS_PASS")
+                  }
+              }
+              splits {
+                  abi {
+                      enable = (System.getenv("APK_SPLIT_ABI") == "iya")
+                      reset()
+                      include "armeabi-v7a", "arm64-v8a", "x86_64"
+                      universalApk true
                   }
               }
               buildTypes {
@@ -867,9 +972,22 @@ jobs:
         run: |
           set -e
           echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > web2apk-project/release.jks
-          echo "KS_PASS=$RELEASE_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+
+          if ! keytool -list -keystore web2apk-project/release.jks -storepass "$RELEASE_KEYSTORE_PASSWORD" >/dev/null 2>&1; then
+            echo "❌ Keystore dari secret RELEASE_KEYSTORE_BASE64 tidak valid, atau RELEASE_KEYSTORE_PASSWORD salah."
+            exit 1
+          fi
+
           ALIAS="$RELEASE_KEYSTORE_ALIAS"
           if [ -z "$ALIAS" ]; then ALIAS="web2apk"; fi
+
+          if ! keytool -list -keystore web2apk-project/release.jks -storepass "$RELEASE_KEYSTORE_PASSWORD" -alias "$ALIAS" >/dev/null 2>&1; then
+            echo "❌ Alias '$ALIAS' tidak ditemukan di keystore. Cek secret RELEASE_KEYSTORE_ALIAS."
+            exit 1
+          fi
+          echo "✅ Keystore & alias valid."
+
+          echo "KS_PASS=$RELEASE_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
           echo "KS_ALIAS=$ALIAS" >> "$GITHUB_ENV"
           echo "✅ Memakai keystore signing permanen dari secret. APK bisa update tanpa uninstall selama nama app sama."
 
@@ -898,23 +1016,38 @@ jobs:
           ./gradlew assembleRelease --no-daemon 2>&1 | tee /tmp/build.log
 
       - name: Verify APK Signature
+        shell: bash
         run: |
           set -e
-          APK_FILE=$(find web2apk-project/app/build/outputs/apk/release -name "*.apk" -type f | head -1)
-          if [ -z "$APK_FILE" ]; then
+          APK_DIR="web2apk-project/app/build/outputs/apk/release"
+          mapfile -t APK_FILES < <(find "$APK_DIR" -name "*.apk" -type f | sort)
+          if [ ${#APK_FILES[@]} -eq 0 ]; then
             echo "APK release tidak ditemukan"; exit 1
           fi
           SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          "$SDK_DIR/build-tools/34.0.0/apksigner" verify --verbose "$APK_FILE"
-          echo "APK_FILE=$APK_FILE" >> "$GITHUB_ENV"
+          for apk in "${APK_FILES[@]}"; do
+            echo "Verifying: $apk"
+            "$SDK_DIR/build-tools/34.0.0/apksigner" verify --verbose "$apk"
+          done
+          printf '%s\n' "${APK_FILES[@]}" > /tmp/apk_files.txt
+          echo "APK_COUNT=${#APK_FILES[@]}" >> "$GITHUB_ENV"
+          echo "✅ ${#APK_FILES[@]} APK terverifikasi."
 
       - name: Rename APK
+        shell: bash
         run: |
           set -e
           CLEAN_NAME=$(printf '%s' "$APP_NAME" | sed 's/[^a-zA-Z0-9]/_/g' | cut -c1-40)
           [ -z "$CLEAN_NAME" ] && CLEAN_NAME="app"
           mkdir -p dist
-          cp "$APK_FILE" "dist/${CLEAN_NAME}_web2apk.apk"
+          while IFS= read -r apk; do
+            BASENAME=$(basename "$apk" .apk)
+            # app-release.apk -> universal; app-armeabi-v7a-release.apk -> armeabi-v7a; dst.
+            SUFFIX=$(echo "$BASENAME" | sed -E 's/^app-?//; s/-release$//')
+            if [ -z "$SUFFIX" ]; then SUFFIX="universal"; fi
+            cp "$apk" "dist/${CLEAN_NAME}_${SUFFIX}_web2apk.apk"
+          done < /tmp/apk_files.txt
+          ls -lh dist/
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
@@ -930,6 +1063,10 @@ jobs:
           echo "Website: $WEB_URL"
           echo "Package: $PACKAGE_NAME"
           echo "Media permission (camera/mic/lokasi): $ENABLE_MEDIA_PERMISSION"
+          echo "Versi app: $APP_VERSION_NAME"
+          echo "Split APK per ABI: $APK_SPLIT_ABI"
+          echo "Mixed content (HTTP di HTTPS): $ALLOW_MIXED_CONTENT"
+          echo "Jumlah APK dihasilkan: $APK_COUNT"
           if [ "${{ steps.secret_check.outputs.has_release_keystore }}" = "true" ]; then
             echo "Signing: PERMANEN (dari secret)"
           else
