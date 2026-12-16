@@ -21,6 +21,11 @@ on:
           - besar
           - kecil
           - split
+      expiry_days:
+        description: 'Masa aktif APK dalam hari (0 = permanen)'
+        required: false
+        type: string
+        default: '0'
       release_tag:
         description: 'Release tag dari bot Telegram'
         required: false
@@ -868,6 +873,168 @@ jobs:
           echo "⚠️ APK/AAB release akan pakai signing bawaan Flutter (debug key)."
           echo "⚠️ JANGAN pakai hasil build ini untuk publish ke Play Store - tambahkan secret di atas dulu."
           echo "KS_PERSISTENT=false" >> "$GITHUB_ENV"
+
+      - name: ⏳ Pasang Masa Aktif APK
+        env:
+          EXPIRY_DAYS: ${{ github.event.inputs.expiry_days || '0' }}
+          APP_DIR: android/app
+        run: |
+          python3 - <<'PYEXPIRY'
+          import os, re, sys, time, datetime
+          from pathlib import Path
+
+          days_raw = os.environ.get("EXPIRY_DAYS", "0").strip() or "0"
+          if not re.fullmatch(r"\d{1,4}", days_raw) or int(days_raw) > 3650:
+              sys.exit(f"❌ expiry_days tidak valid: {days_raw}")
+          days = int(days_raw)
+          if days == 0:
+              print("♾️ Masa aktif: PERMANEN")
+              sys.exit(0)
+
+          expires_at = int(time.time() * 1000) + days * 86400000
+          main = Path(os.environ["APP_DIR"]) / "src/main"
+          manifest = main / "AndroidManifest.xml"
+          text = manifest.read_text(encoding="utf-8")
+          if "</application>" not in text:
+              sys.exit("❌ </application> tidak ditemukan, masa aktif tidak bisa dipasang.")
+
+          pkg = main / "java/com/buildbot/expiry"
+          pkg.mkdir(parents=True, exist_ok=True)
+
+          (pkg / "ExpiryGuard.java").write_text("""package com.buildbot.expiry;
+
+          import android.app.Activity;
+          import android.app.Application;
+          import android.content.ContentProvider;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+
+          public final class ExpiryGuard extends ContentProvider implements Application.ActivityLifecycleCallbacks {
+              private static final long EXPIRES_AT = __EXPIRES_AT__L;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private Activity current;
+              private final Runnable checker = new Runnable() {
+                  @Override public void run() {
+                      if (current == null) return;
+                      check(current);
+                      handler.postDelayed(this, 30000L);
+                  }
+              };
+
+              // Simpan waktu terbesar yang pernah terlihat supaya jam HP tidak bisa dimundurkan.
+              private static boolean isExpired(Context context) {
+                  SharedPreferences prefs = context.getSharedPreferences("bb_expiry", Context.MODE_PRIVATE);
+                  long last = prefs.getLong("last_seen", 0L);
+                  long now = Math.max(System.currentTimeMillis(), last);
+                  prefs.edit().putLong("last_seen", now).apply();
+                  return now >= EXPIRES_AT;
+              }
+
+              private void check(Activity activity) {
+                  if (activity instanceof ExpiredActivity || activity.isFinishing() || !isExpired(activity)) return;
+                  Intent intent = new Intent(activity, ExpiredActivity.class);
+                  intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                  activity.startActivity(intent);
+              }
+
+              @Override public boolean onCreate() {
+                  ((Application) getContext().getApplicationContext()).registerActivityLifecycleCallbacks(this);
+                  return true;
+              }
+
+              @Override public void onActivityCreated(Activity a, Bundle b) { check(a); }
+              @Override public void onActivityResumed(Activity a) {
+                  current = a;
+                  handler.removeCallbacks(checker);
+                  handler.post(checker);
+              }
+              @Override public void onActivityPaused(Activity a) {
+                  current = null;
+                  handler.removeCallbacks(checker);
+              }
+              @Override public void onActivityStarted(Activity a) { }
+              @Override public void onActivityStopped(Activity a) { }
+              @Override public void onActivitySaveInstanceState(Activity a, Bundle b) { }
+              @Override public void onActivityDestroyed(Activity a) { }
+
+              @Override public Cursor query(Uri u, String[] p, String s, String[] a, String o) { return null; }
+              @Override public String getType(Uri u) { return null; }
+              @Override public Uri insert(Uri u, ContentValues v) { return null; }
+              @Override public int delete(Uri u, String s, String[] a) { return 0; }
+              @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
+          }
+          """.replace("__EXPIRES_AT__", str(expires_at)), encoding="utf-8")
+
+          (pkg / "ExpiredActivity.java").write_text("""package com.buildbot.expiry;
+
+          import android.app.Activity;
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          public class ExpiredActivity extends Activity {
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setGravity(Gravity.CENTER);
+                  box.setBackgroundColor(Color.rgb(17, 24, 39));
+                  int pad = (int) (32 * getResources().getDisplayMetrics().density);
+                  box.setPadding(pad, pad, pad, pad);
+
+                  TextView title = new TextView(this);
+                  title.setText("\\u26D4 Masa Aktif Habis");
+                  title.setTextColor(Color.WHITE);
+                  title.setTextSize(24);
+                  title.setGravity(Gravity.CENTER);
+                  box.addView(title);
+
+                  TextView message = new TextView(this);
+                  message.setText("Masa aktif aplikasi ini sudah berakhir.\\nHubungi pembuat aplikasi untuk memperpanjang.");
+                  message.setTextColor(Color.LTGRAY);
+                  message.setTextSize(16);
+                  message.setGravity(Gravity.CENTER);
+                  message.setPadding(0, pad / 2, 0, pad);
+                  box.addView(message);
+
+                  Button close = new Button(this);
+                  close.setText("Tutup");
+                  close.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { finishAndRemoveTask(); }
+                  });
+                  box.addView(close);
+                  setContentView(box);
+              }
+
+              @Override public void onBackPressed() { finishAndRemoveTask(); }
+          }
+          """, encoding="utf-8")
+
+          entries = """        <provider
+                      android:name="com.buildbot.expiry.ExpiryGuard"
+                      android:authorities="${applicationId}.buildbotexpiry"
+                      android:exported="false" />
+                  <activity
+                      android:name="com.buildbot.expiry.ExpiredActivity"
+                      android:exported="false"
+                      android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+          """
+          i = text.rfind("</application>")
+          manifest.write_text(text[:i] + entries + "    " + text[i:], encoding="utf-8")
+          end = datetime.datetime.fromtimestamp(expires_at / 1000, datetime.timezone(datetime.timedelta(hours=7)))
+          print(f"⏳ Masa aktif {days} hari, habis {end:%d-%m-%Y %H:%M} WIB")
+          PYEXPIRY
 
       - name: Set Build Type
         id: build_info
