@@ -276,11 +276,11 @@ jobs:
       - name: Firebase google-services.json Not Configured (info)
         if: steps.secret_check.outputs.has_google_services == 'false'
         run: |
-          if grep -rq "google-services\|firebase" pubspec.yaml 2>/dev/null; then
-            echo "⚠️ Project ini sepertinya memakai Firebase tapi secret GOOGLE_SERVICES_JSON_BASE64 belum diisi."
+          if grep -Eq "^\s*firebase_[a-z_]+\s*:" pubspec.yaml 2>/dev/null; then
+            echo "⚠️ Project ini memakai paket firebase_* (dari pubspec.yaml) tapi secret GOOGLE_SERVICES_JSON_BASE64 belum diisi."
             echo "⚠️ Build bisa gagal di step compile Android kalau plugin Firebase butuh google-services.json."
           else
-            echo "ℹ️ Tidak ada indikasi Firebase, dilewati."
+            echo "ℹ️ Tidak ada paket firebase_* terdeteksi di pubspec.yaml, dilewati."
           fi
 
       # ============================================
@@ -766,8 +766,20 @@ jobs:
           set -e
           echo "$FLUTTER_KEYSTORE_BASE64" | base64 -d > android/app/upload-keystore.jks
 
+          if ! keytool -list -keystore android/app/upload-keystore.jks -storepass "$FLUTTER_KEYSTORE_PASSWORD" >/dev/null 2>&1; then
+            echo "❌ Keystore dari secret FLUTTER_KEYSTORE_BASE64 tidak valid, atau FLUTTER_KEYSTORE_PASSWORD salah."
+            exit 1
+          fi
+
           ALIAS="$FLUTTER_KEYSTORE_ALIAS"
           if [ -z "$ALIAS" ]; then ALIAS="upload"; fi
+
+          if ! keytool -list -keystore android/app/upload-keystore.jks -storepass "$FLUTTER_KEYSTORE_PASSWORD" -alias "$ALIAS" >/dev/null 2>&1; then
+            echo "❌ Alias '$ALIAS' tidak ditemukan di keystore. Cek secret FLUTTER_KEYSTORE_ALIAS."
+            exit 1
+          fi
+          echo "✅ Keystore & alias valid."
+
           KEY_PASS="$FLUTTER_KEYSTORE_KEY_PASSWORD"
           if [ -z "$KEY_PASS" ]; then KEY_PASS="$FLUTTER_KEYSTORE_PASSWORD"; fi
 
@@ -864,6 +876,15 @@ jobs:
           dart --disable-analytics
           flutter pub get
 
+      - name: 🧪 Run Flutter Tests (if any)
+        run: |
+          if [ -d "test" ] && find test -name "*_test.dart" | grep -q .; then
+            echo "🧪 Menjalankan flutter test..."
+            flutter test || { echo "❌ Ada test yang gagal. Build dihentikan."; exit 1; }
+          else
+            echo "ℹ️ Tidak ada folder test/ atau file *_test.dart, lewati testing."
+          fi
+
       - name: Build APK Debug
         if: steps.build_info.outputs.build_type == 'apk-debug'
         run: |
@@ -910,6 +931,37 @@ jobs:
           echo "Output files:"
           ls -lh output/
 
+      - name: 🔑 Generate Checksums
+        run: |
+          cd output
+          sha256sum * > CHECKSUMS.txt
+          echo "=== SHA256 Checksums ==="
+          cat CHECKSUMS.txt
+
+      - name: 🔎 Verify Signature
+        run: |
+          set -e
+          BUILD_TYPE="${{ steps.build_info.outputs.build_type }}"
+          if [ "$BUILD_TYPE" = "aab-release" ]; then
+            AAB_FILE=$(find output -name "*.aab" | head -1)
+            if [ -z "$AAB_FILE" ]; then echo "AAB tidak ditemukan"; exit 1; fi
+            echo "Verifying AAB signature: $AAB_FILE"
+            jarsigner -verify -verbose -certs "$AAB_FILE" || { echo "❌ AAB tidak tertandatangani dengan benar"; exit 1; }
+            echo "✅ AAB signature valid"
+          else
+            APK_FILE=$(find output -name "*.apk" | head -1)
+            if [ -z "$APK_FILE" ]; then echo "APK tidak ditemukan"; exit 1; fi
+            SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+            APKSIGNER=$(find "$SDK_DIR/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -1)
+            if [ -z "$APKSIGNER" ]; then
+              echo "⚠️ apksigner tidak ditemukan di SDK, lewati verifikasi."
+            else
+              echo "Verifying APK signature: $APK_FILE"
+              "$APKSIGNER" verify --verbose "$APK_FILE"
+              echo "✅ APK signature valid"
+            fi
+          fi
+
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
@@ -917,6 +969,15 @@ jobs:
           path: output/
           retention-days: 3
           if-no-files-found: error
+
+      - name: 🧩 Upload Debug Symbols (optional)
+        if: hashFiles('build/debug-info/**') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-debug-symbols-${{ steps.build_info.outputs.build_type }}-${{ github.run_number }}
+          path: build/debug-info/
+          retention-days: 14
+          if-no-files-found: ignore
 
       - name: Build Summary
         if: always()
@@ -940,3 +1001,14 @@ jobs:
           echo '```' >> $GITHUB_STEP_SUMMARY
           ls -lh output/ 2>/dev/null >> $GITHUB_STEP_SUMMARY || echo "No output files" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 🔑 SHA256 Checksums" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          cat output/CHECKSUMS.txt 2>/dev/null >> $GITHUB_STEP_SUMMARY || echo "Tidak ada checksum" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+      - name: 🧹 Cleanup Sensitive Files
+        if: always()
+        run: |
+          rm -f android/key.properties android/app/upload-keystore.jks android/app/google-services.json
+          echo "🧹 File sensitif (key.properties, upload-keystore.jks, google-services.json) dibersihkan dari workspace runner."
