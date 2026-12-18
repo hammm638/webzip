@@ -66,8 +66,21 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Siapkan Android SDK (bawaan runner)
+        run: |
+          # ubuntu-latest sudah punya Android SDK di $ANDROID_HOME, tidak perlu setup-android.
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKM=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+          echo "sdkmanager: $SDKM"
+          # Terima semua lisensi supaya Gradle bisa mengunduh platform/build-tools yang dibutuhkan project.
+          yes | "$SDKM" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+          # Pastikan build-tools (zipalign/apksigner) ada.
+          if ! ls "$ANDROID_HOME"/build-tools/* >/dev/null 2>&1; then
+            "$SDKM" --sdk_root="$ANDROID_HOME" "build-tools;34.0.0" || true
+          fi
+          ls "$ANDROID_HOME/build-tools" || true
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
