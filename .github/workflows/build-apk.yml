@@ -21,6 +21,14 @@ on:
           - besar
           - kecil
           - split
+      net_mode:
+        description: 'online = wajib internet saat dibuka | offline = tanpa syarat internet'
+        required: false
+        type: choice
+        options:
+          - 'offline'
+          - 'online'
+        default: 'offline'
       expiry_days:
         description: 'Masa aktif APK dalam hari (0 = permanen)'
         required: false
@@ -1207,6 +1215,113 @@ jobs:
           manifest.write_text(text[:i] + entry + text[i:], encoding="utf-8")
           print("Splash terpasang")
           PYSPLASH
+
+      - name: Mode Online (wajib internet)
+        if: github.event.inputs.net_mode == 'online'
+        run: |
+          python3 - <<'PYNET'
+          import sys
+          from pathlib import Path
+
+          main = Path("android/app/src/main")
+          manifest = main / "AndroidManifest.xml"
+          text = manifest.read_text(encoding="utf-8")
+          if "</application>" not in text:
+              sys.exit("</application> tidak ditemukan")
+
+          pkg = main / "java/com/buildbot/net"
+          pkg.mkdir(parents=True, exist_ok=True)
+          (pkg / "NetGuard.java").write_text("""package com.buildbot.net;
+
+          import android.app.Activity;
+          import android.app.Application;
+          import android.content.ContentProvider;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.database.Cursor;
+          import android.graphics.Color;
+          import android.net.ConnectivityManager;
+          import android.net.NetworkInfo;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.Gravity;
+          import android.view.ViewGroup;
+          import android.widget.TextView;
+
+          public final class NetGuard extends ContentProvider implements Application.ActivityLifecycleCallbacks {
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private Activity current;
+              private TextView cover;
+              private final Runnable checker = new Runnable() {
+                  @Override public void run() {
+                      if (current == null) return;
+                      ConnectivityManager cm = (ConnectivityManager) current.getSystemService(Context.CONNECTIVITY_SERVICE);
+                      NetworkInfo info = cm == null ? null : cm.getActiveNetworkInfo();
+                      if (info != null && info.isConnected()) {
+                          hide();
+                      } else if (cover == null) {
+                          cover = new TextView(current);
+                          cover.setText("Butuh koneksi internet\\\\n\\\\nNyalakan data seluler atau Wi-Fi.");
+                          cover.setTextColor(Color.WHITE);
+                          cover.setTextSize(18);
+                          cover.setGravity(Gravity.CENTER);
+                          cover.setBackgroundColor(Color.rgb(17, 24, 39));
+                          cover.setClickable(true);
+                          cover.setElevation(10000f);
+                          ((ViewGroup) current.getWindow().getDecorView()).addView(cover, new ViewGroup.LayoutParams(-1, -1));
+                      }
+                      handler.postDelayed(this, 2000L);
+                  }
+              };
+
+              private void hide() {
+                  if (cover != null && cover.getParent() != null) ((ViewGroup) cover.getParent()).removeView(cover);
+                  cover = null;
+              }
+
+              @Override public boolean onCreate() {
+                  ((Application) getContext().getApplicationContext()).registerActivityLifecycleCallbacks(this);
+                  return true;
+              }
+              @Override public void onActivityResumed(Activity a) {
+                  current = a;
+                  handler.removeCallbacks(checker);
+                  handler.post(checker);
+              }
+              @Override public void onActivityPaused(Activity a) {
+                  handler.removeCallbacks(checker);
+                  hide();
+                  current = null;
+              }
+              @Override public void onActivityCreated(Activity a, Bundle b) { }
+              @Override public void onActivityStarted(Activity a) { }
+              @Override public void onActivityStopped(Activity a) { }
+              @Override public void onActivitySaveInstanceState(Activity a, Bundle b) { }
+              @Override public void onActivityDestroyed(Activity a) { }
+              @Override public Cursor query(Uri u, String[] p, String s, String[] a, String o) { return null; }
+              @Override public String getType(Uri u) { return null; }
+              @Override public Uri insert(Uri u, ContentValues v) { return null; }
+              @Override public int delete(Uri u, String s, String[] a) { return 0; }
+              @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
+          }
+          """, encoding="utf-8")
+
+          entry = """    <provider
+                      android:name="com.buildbot.net.NetGuard"
+                      android:authorities="${applicationId}.buildbotnet"
+                      android:exported="false" />
+              """
+          i = text.rfind("</application>")
+          text = text[:i] + entry + text[i:]
+          for perm in ("INTERNET", "ACCESS_NETWORK_STATE"):
+              if 'android.permission.%s"' % perm not in text:
+                  j = text.index("<application")
+                  text = text[:j] + '<uses-permission android:name="android.permission.%s" />\n    ' % perm + text[j:]
+          manifest.write_text(text, encoding="utf-8")
+          print("Mode online terpasang")
+          PYNET
 
       - name: Set Build Type
         id: build_info
