@@ -24,6 +24,14 @@ on:
           - 'tidak'
           - 'iya'
         default: 'tidak'
+      net_mode:
+        description: 'online = muat dari internet | offline = web disimpan di dalam APK'
+        required: false
+        type: choice
+        options:
+          - 'online'
+          - 'offline'
+        default: 'online'
       expiry_days:
         description: 'Masa aktif APK dalam hari (0 = permanen)'
         required: false
@@ -1237,6 +1245,69 @@ jobs:
           end = datetime.datetime.fromtimestamp(expires_at / 1000, datetime.timezone(datetime.timedelta(hours=7)))
           print(f"⏳ Masa aktif {days} hari, habis {end:%d-%m-%Y %H:%M} WIB")
           PYEXPIRY
+
+      - name: Mode Offline (simpan web ke dalam APK)
+        if: github.event.inputs.net_mode == 'offline'
+        run: |
+          python3 - <<'PYOFF'
+          import os, re, sys, json, subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit, unquote, quote
+
+          url = os.environ["WEB_URL"].strip()
+          final = subprocess.run(["curl", "-Ls", "--max-time", "60", "-o", "/dev/null", "-w", "%{url_effective}", url],
+                                 capture_output=True, text=True).stdout or url
+          app = Path("web2apk-project/app")
+          assets = app / "src/main/assets"
+          assets.mkdir(parents=True, exist_ok=True)
+          try:
+              subprocess.run(["wget", "--recursive", "--level=3", "--page-requisites", "--convert-links",
+                              "--adjust-extension", "--no-host-directories", "--quota=100m", "--timeout=30",
+                              "--tries=2", "-P", str(assets), final], timeout=600)
+          except subprocess.TimeoutExpired:
+              sys.exit("Website terlalu besar untuk mode offline")
+
+          p = unquote(urlsplit(final).path).lstrip("/")
+          if p == "" or p.endswith("/"):
+              cands = [p + "index.html"]
+          else:
+              cands = [p, p + ".html", p + "/index.html"]
+          start = next((c for c in cands if (assets / c).is_file() and c.endswith((".html", ".htm"))), None)
+          if not start:
+              sys.exit("Halaman utama gagal disalin, mode offline tidak bisa dipakai untuk web ini")
+
+          def sub(f, old, new):
+              s = f.read_text(encoding="utf-8")
+              if old not in s:
+                  sys.exit("Patch offline gagal: " + old)
+              f.write_text(s.replace(old, new, 1), encoding="utf-8")
+
+          java = app / "src/main/java/com/web2apk/app/MainActivity.java"
+          s = java.read_text(encoding="utf-8")
+          local = "https://appassets.androidplatform.net/" + quote(start)
+          s, n = re.subn(r'webView\.loadUrl\(".*?"\);', lambda m: "webView.loadUrl(%s);" % json.dumps(local), s)
+          if n != 1:
+              sys.exit("Patch offline gagal: loadUrl")
+          java.write_text(s, encoding="utf-8")
+          sub(java, "webView.setWebViewClient(new WebViewClient() {", """webView.setWebViewClient(new WebViewClient() {
+                      private final androidx.webkit.WebViewAssetLoader assetLoader =
+                          new androidx.webkit.WebViewAssetLoader.Builder()
+                              .addPathHandler("/", new androidx.webkit.WebViewAssetLoader.AssetsPathHandler(MainActivity.this))
+                              .build();
+
+                      @Override
+                      public android.webkit.WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          return assetLoader.shouldInterceptRequest(r.getUrl());
+                      }
+          """)
+          sub(java, "private boolean isNetworkAvailable() {", "private boolean isNetworkAvailable() {\n        if (true) return true;")
+          gradle = app / "build.gradle"
+          sub(gradle, "implementation 'androidx.core:core:1.12.0'",
+              "implementation 'androidx.core:core:1.12.0'\n    implementation 'androidx.webkit:webkit:1.8.0'")
+          # Bawaan aapt membuang folder berawalan "_" (misalnya _next)
+          sub(gradle, "compileSdk 34", "compileSdk 34\n    aaptOptions { ignoreAssetsPattern '!.git:!.DS_Store:!thumbs.db:!*~' }")
+          print("Mode offline siap, halaman awal:", start)
+          PYOFF
 
       - name: Build APK
         run: |
