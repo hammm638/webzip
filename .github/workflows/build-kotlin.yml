@@ -22,6 +22,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: kotlin-build-${{ inputs.release_tag }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -30,16 +34,26 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Download ZIP dari release
+        env:
+          TAG: ${{ inputs.release_tag }}
         run: |
           mkdir -p src
-          gh release download "${{ inputs.release_tag }}" \
-            --repo "${{ github.repository }}" \
-            --pattern "*.zip" --dir src
+          OK=0
+          for n in 1 2 3 4 5; do
+            if gh release download "$TAG" --repo "${{ github.repository }}" \
+                 --pattern "*.zip" --dir src --clobber; then OK=1; break; fi
+            echo "Release belum siap (percobaan $n), tunggu $((n*5)) detik..."
+            sleep $((n*5))
+          done
+          [ "$OK" = 1 ] || { echo "::error::Gagal download ZIP dari release $TAG."; exit 1; }
           ls -la src
 
       - name: Extract ZIP
         run: |
           cd src
+          COUNT=$(find . -maxdepth 1 -name "*.zip" | wc -l)
+          [ "$COUNT" -eq 1 ] || { echo "::error::Release harus berisi tepat 1 ZIP (ada $COUNT)."; exit 1; }
+          unzip -tq ./*.zip || { echo "::error::ZIP rusak atau berpassword."; exit 1; }
           unzip -q -o ./*.zip -d project
           rm -f ./*.zip
 
@@ -60,11 +74,58 @@ jobs:
           echo "Root project: $ROOT"
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
 
-      - name: Setup JDK 17
+      - name: Cek file yang dibutuhkan
+        working-directory: ${{ steps.root.outputs.root }}
+        run: |
+          ERR=0
+          fail() { echo "::error::$1"; ERR=1; }
+          warn() { echo "::warning::$1"; }
+          has() { find . -path "$1" -not -path "*/build/*" | grep -q .; }
+
+          has "*/build.gradle*"                  || fail "build.gradle(.kts) tidak ada."
+          has "*/src/main/AndroidManifest.xml"   || fail "src/main/AndroidManifest.xml tidak ada."
+          if ! has "*/src/*.kt" && ! has "*/src/*.java"; then
+            warn "Tidak ada file .kt / .java di folder src."
+          fi
+          has "./settings.gradle*"               || warn "settings.gradle(.kts) tidak ada."
+          has "./gradle.properties"              || warn "gradle.properties tidak ada, akan dibuat."
+          has "./gradlew"                        || warn "gradlew tidak ada, pakai Gradle dari runner."
+          has "./gradle/wrapper/gradle-wrapper.jar" || warn "gradle-wrapper.jar tidak ada, pakai Gradle dari runner."
+
+          if grep -rqs "com.google.gms.google-services\|libs.plugins.google.services" --include="*.gradle*" . \
+             && ! has "*/google-services.json"; then
+            warn "Project memakai Google Services tapi google-services.json tidak ada (build bisa gagal)."
+          fi
+
+          [ "$ERR" = 0 ] || exit 1
+          echo "Pengecekan file selesai."
+
+      - name: Deteksi versi Gradle dan JDK
+        id: ver
+        working-directory: ${{ steps.root.outputs.root }}
+        run: |
+          AGP=$(cat build.gradle build.gradle.kts settings.gradle settings.gradle.kts gradle/libs.versions.toml 2>/dev/null \
+            | grep -E "com\.android\.tools\.build:gradle:|com\.android\.(application|library).*version|^[[:space:]]*(agp|androidGradlePlugin)[[:space:]]*=" \
+            | grep -oE "[0-9]+\.[0-9]+(\.[0-9]+)?" | head -1)
+          JDK=17
+          case "$AGP" in
+            9.*) GV=9.4.1 ;;
+            7.*) GV=7.6.4 ;;
+            3.*|4.*) GV=6.9.4; JDK=11 ;;
+            *)   GV=8.13 ;;
+          esac
+          W=$(grep -oE "gradle-[0-9.]+-(bin|all)" gradle/wrapper/gradle-wrapper.properties 2>/dev/null \
+            | grep -oE "[0-9]+(\.[0-9]+)+" | head -1)
+          [ -n "$W" ] && GV="$W"
+          echo "AGP=${AGP:-tidak terdeteksi} | Gradle=$GV | JDK=$JDK"
+          echo "gradle=$GV" >> "$GITHUB_OUTPUT"
+          echo "jdk=$JDK" >> "$GITHUB_OUTPUT"
+
+      - name: Setup JDK
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: ${{ steps.ver.outputs.jdk }}
 
       - name: Siapkan Android SDK (bawaan runner)
         run: |
@@ -85,32 +146,47 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
+          gradle-version: ${{ steps.ver.outputs.gradle }}
           cache-disabled: true
 
       - name: Siapkan Gradle wrapper
         working-directory: ${{ steps.root.outputs.root }}
         run: |
-          if [ -f gradlew ]; then
+          # local.properties dari PC pembuat berisi path SDK yang salah
+          rm -f local.properties
+          touch gradle.properties
+          if grep -rqs "androidx\." --include="*.gradle*" --include="*.toml" . \
+             && ! grep -q "^android.useAndroidX" gradle.properties; then
+            printf '\nandroid.useAndroidX=true\n' >> gradle.properties
+          fi
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ] && [ -f gradle/wrapper/gradle-wrapper.properties ]; then
+            sed -i 's/\r$//' gradlew
             chmod +x gradlew
             echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
           else
-            echo "gradlew tidak ada, pakai Gradle bawaan runner"
+            echo "Wrapper tidak lengkap, pakai Gradle bawaan runner"
             echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
           fi
 
       - name: Build APK
         working-directory: ${{ steps.root.outputs.root }}
         run: |
-          set -e
+          set -eo pipefail
           if [ "${{ inputs.build_type }}" = "apk-debug" ]; then
             TASK=assembleDebug
           else
             TASK=assembleRelease
           fi
-          $GRADLE_CMD "$TASK" --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx3g"
+          $GRADLE_CMD "$TASK" --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx3g" 2>&1 \
+            | tee "$GITHUB_WORKSPACE/build.log"
 
       - name: Kumpulkan APK (zipalign + sign bila perlu)
         working-directory: ${{ steps.root.outputs.root }}
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -e
           mkdir -p "$GITHUB_WORKSPACE/out"
@@ -118,9 +194,9 @@ jobs:
           echo "Build-tools: $BT"
 
           if [ "${{ inputs.build_type }}" = "apk-debug" ]; then
-            PATTERN="*/build/outputs/apk/debug/*.apk"
+            PATTERN="*/build/outputs/apk/*debug/*.apk"
           else
-            PATTERN="*/build/outputs/apk/release/*.apk"
+            PATTERN="*/build/outputs/apk/*release/*.apk"
           fi
 
           # Ambil APK dari module app (yang punya output apk), abaikan androidTest
@@ -131,9 +207,18 @@ jobs:
           # Keystore debug dipakai untuk menandatangani APK release yang belum signed,
           # supaya APK bisa langsung diinstall.
           KS="$RUNNER_TEMP/bot.keystore"
-          keytool -genkeypair -v -keystore "$KS" -storepass android -keypass android \
-            -alias botkey -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Build Bot, O=Bot, C=ID" >/dev/null 2>&1
+          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ]; then
+            echo "Pakai keystore dari secret."
+            echo "$KS_B64" | base64 -d > "$KS"
+            ALIAS="${KS_ALIAS:-upload}"
+            export KS_PASS KEY_PASS="${KEY_PASS:-$KS_PASS}"
+          else
+            keytool -genkeypair -v -keystore "$KS" -storepass android -keypass android \
+              -alias botkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Build Bot, O=Bot, C=ID" >/dev/null 2>&1
+            ALIAS=botkey
+            export KS_PASS=android KEY_PASS=android
+          fi
 
           i=0
           for APK in "${APKS[@]}"; do
@@ -141,14 +226,24 @@ jobs:
             NAME="app-${{ inputs.build_type }}-$i.apk"
             if [[ "$APK" == *-unsigned.apk || "${{ inputs.build_type }}" = "apk-release" ]]; then
               "$BT/zipalign" -f -p 4 "$APK" "$RUNNER_TEMP/aligned.apk"
-              "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
+              "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$ALIAS" \
+                --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
                 --out "$GITHUB_WORKSPACE/out/$NAME" "$RUNNER_TEMP/aligned.apk" \
                 || cp "$APK" "$GITHUB_WORKSPACE/out/$NAME"
             else
               cp "$APK" "$GITHUB_WORKSPACE/out/$NAME"
             fi
+            "$BT/apksigner" verify "$GITHUB_WORKSPACE/out/$NAME" \
+              || { echo "::error::$NAME tidak bertanda tangan valid."; exit 1; }
           done
+          rm -f "$KS"
           ls -la "$GITHUB_WORKSPACE/out"
+          {
+            echo "## Hasil Build"
+            echo '```'
+            (cd "$GITHUB_WORKSPACE/out" && sha256sum *.apk)
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -156,4 +251,13 @@ jobs:
           name: kotlin-build-${{ inputs.release_tag }}
           path: out/*.apk
           if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload log kalau gagal
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kotlin-log-${{ inputs.release_tag }}
+          path: build.log
+          if-no-files-found: ignore
           retention-days: 1
