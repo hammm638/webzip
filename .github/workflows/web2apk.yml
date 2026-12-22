@@ -393,6 +393,7 @@ jobs:
                       public void onPageFinished(WebView view, String url) {
                           super.onPageFinished(view, url);
                           hideSplash();
+                          saveLogin();
                       }
 
                       @Override
@@ -558,8 +559,40 @@ jobs:
                       }
                   });
 
+                  restoreLogin();
                   loadWithConnectivityCheck();
                   registerNetworkCallback();
+              }
+
+              // Simpan cookie login supaya tidak hilang saat aplikasi ditutup.
+              private void saveLogin() {
+                  CookieManager cm = CookieManager.getInstance();
+                  String c = cm.getCookie(__URL__);
+                  getSharedPreferences("login", Context.MODE_PRIVATE).edit()
+                      .putString("cookie", c == null ? "" : c).apply();
+                  cm.flush();
+              }
+
+              private void restoreLogin() {
+                  String saved = getSharedPreferences("login", Context.MODE_PRIVATE)
+                      .getString("cookie", "");
+                  if (saved.isEmpty()) return;
+                  CookieManager cm = CookieManager.getInstance();
+                  String current = cm.getCookie(__URL__);
+                  String have = "; " + (current == null ? "" : current);
+                  String secure = __URL__.startsWith("https") ? "; Secure" : "";
+                  for (String part : saved.split("; ")) {
+                      int eq = part.indexOf('=');
+                      if (eq < 1 || have.contains("; " + part.substring(0, eq + 1))) continue;
+                      cm.setCookie(__URL__, part + "; Path=/; Max-Age=2592000" + secure);
+                  }
+                  cm.flush();
+              }
+
+              @Override
+              protected void onPause() {
+                  saveLogin();
+                  super.onPause();
               }
 
               private void registerNetworkCallback() {
