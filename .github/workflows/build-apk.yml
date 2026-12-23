@@ -1126,6 +1126,7 @@ jobs:
                       new int[]{Color.parseColor("#__C1__"), Color.parseColor("#__C2__")}));
                   int fg = Color.parseColor("#__FG__");
 
+                  box.addView(new View(activity), new LinearLayout.LayoutParams(-1, 0, 1f));
                   ImageView icon = new ImageView(activity);
                   icon.setImageResource(activity.getApplicationInfo().icon);
                   LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(dp(activity, 96), dp(activity, 96));
@@ -1152,6 +1153,13 @@ jobs:
                       box.addView(t);
                   }
 
+                  TextView foot = new TextView(activity);
+                  foot.setText("Powered by @digitecid_official\n\u00a9 2026-2027");
+                  foot.setTextColor(fg);
+                  foot.setTextSize(12);
+                  foot.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
+                  foot.setPadding(0, 0, 0, dp(activity, 48));
+                  box.addView(foot, new LinearLayout.LayoutParams(-1, 0, 1f));
                   root.addView(box, new ViewGroup.LayoutParams(-1, -1));
                   animateIcon(icon, "__ANIM__");
                   box.postDelayed(new Runnable() {
