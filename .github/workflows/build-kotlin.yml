@@ -281,6 +281,7 @@ jobs:
         with:
           name: kotlin-build-${{ inputs.release_tag }}
           path: out/*.apk
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
 
