@@ -14,6 +14,14 @@ on:
         options:
           - apk-debug
           - apk-release
+      net_mode:
+        description: "online = wajib internet | offline = tanpa syarat internet"
+        required: false
+        type: choice
+        options:
+          - offline
+          - online
+        default: offline
       release_tag:
         description: "Tag release yang berisi ZIP project"
         required: true
@@ -33,6 +41,12 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      - name: Ambil script bot
+        uses: actions/checkout@v4
+        with:
+          path: bot
+          sparse-checkout: .github/scripts
+
       - name: Download ZIP dari release
         env:
           TAG: ${{ inputs.release_tag }}
@@ -167,6 +181,11 @@ jobs:
             echo "Wrapper tidak lengkap, pakai Gradle bawaan runner"
             echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
           fi
+
+      - name: Splash dan Mode
+        env:
+          NET_MODE: ${{ github.event.inputs.net_mode }}
+        run: python3 bot/.github/scripts/splash_mode.py "${{ steps.root.outputs.root }}" "$NET_MODE"
 
       - name: Build APK
         working-directory: ${{ steps.root.outputs.root }}
