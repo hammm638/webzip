@@ -170,6 +170,16 @@ public final class SplashProvider extends ContentProvider implements Application
         lp.topMargin = dp(activity, 28);
         box.addView(loader, lp);
 
+        TextView foot = new TextView(activity);
+        foot.setText("Powered by @digitecid_official\n\u00a9 2026-2027");
+        foot.setTextColor(alpha(fg, 200));
+        foot.setTextSize(12);
+        foot.setLetterSpacing(0.04f);
+        foot.setLineSpacing(dp(activity, 4), 1f);
+        foot.setGravity(Gravity.CENTER);
+        foot.setPadding(dp(activity, 16), 0, dp(activity, 16), dp(activity, 48));
+        screen.addView(foot, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+
         root.addView(screen, new ViewGroup.LayoutParams(-1, -1));
         animateIcon(card, "__ANIM__");
 
