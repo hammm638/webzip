@@ -187,6 +187,18 @@ jobs:
           NET_MODE: ${{ github.event.inputs.net_mode }}
         run: python3 bot/.github/scripts/splash_mode.py "${{ steps.root.outputs.root }}" "$NET_MODE"
 
+      - name: Auto fix repository plugin
+        run: |
+          cat > "$RUNNER_TEMP/repo.gradle" <<'EOF'
+          beforeSettings { s ->
+            s.pluginManagement.repositories {
+              gradlePluginPortal()
+              google()
+              mavenCentral()
+            }
+          }
+          EOF
+
       - name: Build APK
         working-directory: ${{ steps.root.outputs.root }}
         run: |
@@ -196,7 +208,7 @@ jobs:
           else
             TASK=assembleRelease
           fi
-          $GRADLE_CMD "$TASK" --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx3g" 2>&1 \
+          $GRADLE_CMD -I "$RUNNER_TEMP/repo.gradle" "$TASK" --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx3g" 2>&1 \
             | tee "$GITHUB_WORKSPACE/build.log"
 
       - name: Kumpulkan APK (zipalign + sign bila perlu)
