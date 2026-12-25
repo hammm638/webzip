@@ -1,0 +1,1444 @@
+name: Web to APK Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      web_url:
+        description: 'URL Website'
+        required: true
+        type: string
+      app_name:
+        description: 'Nama Aplikasi'
+        required: true
+        type: string
+      icon_url:
+        description: 'URL Icon (PNG/JPG) - kosongkan untuk default'
+        required: false
+        type: string
+        default: ''
+      enable_media_permission:
+        description: 'Izinkan akses kamera/mic/lokasi (untuk fitur web seperti upload foto/voice/peta)'
+        required: false
+        type: choice
+        options:
+          - 'tidak'
+          - 'iya'
+        default: 'tidak'
+      net_mode:
+        description: 'online = muat dari internet | offline = web disimpan di dalam APK'
+        required: false
+        type: choice
+        options:
+          - 'online'
+          - 'offline'
+        default: 'online'
+      expiry_days:
+        description: 'Masa aktif APK dalam hari (0 = permanen)'
+        required: false
+        type: string
+        default: '0'
+      app_version_name:
+        description: 'Versi aplikasi (versionName), misal 1.0.0'
+        required: false
+        type: string
+        default: '1.0'
+      apk_split_abi:
+        description: 'Pisah APK per arsitektur (ukuran lebih kecil per HP) + tetap sediakan APK universal'
+        required: false
+        type: choice
+        options:
+          - 'tidak'
+          - 'iya'
+        default: 'tidak'
+      allow_mixed_content:
+        description: 'Izinkan konten HTTP di halaman HTTPS (mixed content)'
+        required: false
+        type: choice
+        options:
+          - 'iya'
+          - 'tidak'
+        default: 'iya'
+
+      package_name:
+        required: false
+        type: string
+        default: ''
+      version_code:
+        required: false
+        type: string
+        default: ''
+      user_signing:
+        description: 'Keystore user (terenkripsi, dari bot)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  APP_NAME: ${{ github.event.inputs.app_name }}
+  WEB_URL: ${{ github.event.inputs.web_url }}
+  ICON_URL: ${{ github.event.inputs.icon_url }}
+  ENABLE_MEDIA_PERMISSION: ${{ github.event.inputs.enable_media_permission }}
+  APP_VERSION_NAME: ${{ github.event.inputs.app_version_name }}
+  APK_SPLIT_ABI: ${{ github.event.inputs.apk_split_abi }}
+  ALLOW_MIXED_CONTENT: ${{ github.event.inputs.allow_mixed_content }}
+
+jobs:
+  build:
+    name: Build Web to APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Check Available Secrets
+        id: secret_check
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$RELEASE_KEYSTORE_PASSWORD" ]; then
+            echo "has_release_keystore=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_release_keystore=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate Inputs and Compute Package Name
+        run: |
+          set -e
+          case "$WEB_URL" in
+            http://*|https://*) ;;
+            *) echo "URL harus diawali http:// atau https://"; exit 1 ;;
+          esac
+          if [ -z "$(printf '%s' "$APP_NAME" | tr -d '[:space:]')" ]; then
+            echo "Nama aplikasi kosong"; exit 1
+          fi
+
+          # Package name diturunkan dari nama app (bukan run number lagi), supaya
+          # build berikutnya dengan nama app yang sama punya applicationId yang SAMA.
+          # Ini penting agar APK bisa di-"update" (install ulang menimpa versi lama)
+          # bukan dianggap aplikasi baru oleh Android.
+          SLUG=$(printf '%s' "$APP_NAME" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')
+          if [ -z "$SLUG" ]; then SLUG="app"; fi
+          case "$SLUG" in [0-9]*) SLUG="a$SLUG" ;; esac
+          echo "PACKAGE_NAME=com.web2apk.$SLUG" >> "$GITHUB_ENV"
+          echo "ℹ️ Package name: com.web2apk.$SLUG"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-34 build-tools;34.0.0'
+
+      - name: Install Dependencies
+        run: |
+          set -e
+          sudo apt-get update -y
+          sudo apt-get install -y python3-pil
+
+      - name: Download and Prepare App Icon
+        run: |
+          set -e
+          mkdir -p assets res/icon/android
+          rm -f assets/icon_source assets/icon_original.png
+          if [ -n "$ICON_URL" ]; then
+            curl -fL --retry 3 --connect-timeout 15 --max-time 60 \
+              -A "Mozilla/5.0" "$ICON_URL" -o assets/icon_source || true
+          fi
+          ICON_VALID=0
+          if [ -s assets/icon_source ] && \
+             python3 -c "from PIL import Image; Image.open('assets/icon_source').verify()" 2>/dev/null; then
+            ICON_VALID=1
+          fi
+          if [ "$ICON_VALID" -ne 1 ]; then
+            rm -f assets/icon_source
+            python3 - <<'PYICON'
+          from PIL import Image, ImageDraw, ImageFont
+          img = Image.new("RGBA", (512, 512), (108, 92, 231, 255))
+          draw = ImageDraw.Draw(img)
+          try:
+              font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 120)
+          except Exception:
+              font = ImageFont.load_default()
+          text = "APK"
+          box = draw.textbbox((0, 0), text, font=font)
+          draw.text(((512-(box[2]-box[0])/2), (512-(box[3]-box[1])/2)-10),
+                    text, fill=(255,255,255,255), font=font)
+          img.save("assets/icon_source", "PNG", optimize=True)
+          PYICON
+          fi
+          python3 - <<'PYICONPREP'
+          from PIL import Image, ImageOps
+          img = ImageOps.exif_transpose(Image.open("assets/icon_source")).convert("RGBA")
+          img.save("assets/icon_original.png", "PNG", optimize=True)
+          PYICONPREP
+          python3 - <<'PYICONS'
+          from PIL import Image
+          src = Image.open("assets/icon_original.png").convert("RGBA")
+          for size in (48, 72, 96, 144, 192):
+              im = src.copy()
+              im.thumbnail((size, size), Image.Resampling.LANCZOS)
+              canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+              canvas.alpha_composite(im, ((size-im.width)//2, (size-im.height)//2))
+              canvas.save(f"res/icon/android/icon-{size}.png", optimize=True)
+
+          # Adaptive icon (Android 8+): background warna brand + foreground icon dengan padding
+          adaptive_size = 432
+          bg = Image.new("RGBA", (adaptive_size, adaptive_size), (108, 92, 231, 255))
+          bg.save("res/icon/android/adaptive_background.png", optimize=True)
+
+          fg = Image.new("RGBA", (adaptive_size, adaptive_size), (0, 0, 0, 0))
+          inner = src.copy()
+          inner.thumbnail((int(adaptive_size * 0.65), int(adaptive_size * 0.65)), Image.Resampling.LANCZOS)
+          fg.alpha_composite(inner, ((adaptive_size - inner.width) // 2, (adaptive_size - inner.height) // 2))
+          fg.save("res/icon/android/adaptive_foreground.png", optimize=True)
+          PYICONS
+
+      - name: Generate Android WebView Project
+        run: |
+          set -e
+          P=web2apk-project
+          mkdir -p "$P/app/src/main/java/com/web2apk/app"
+          mkdir -p "$P/app/src/main/res/values"
+          mkdir -p "$P/app/src/main/res/drawable"
+          mkdir -p "$P/app/src/main/res/mipmap-anydpi-v26"
+          for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            mkdir -p "$P/app/src/main/res/mipmap-$d"
+          done
+          mkdir -p "$P/gradle/wrapper"
+
+          python3 - <<'PYGEN'
+          import os, json
+          from pathlib import Path
+          from xml.sax.saxutils import escape
+
+          name = " ".join(os.environ["APP_NAME"].split())[:60]
+          url = os.environ["WEB_URL"].strip()
+          enable_media = os.environ.get("ENABLE_MEDIA_PERMISSION", "tidak").strip().lower() == "iya"
+
+          Path("web2apk-project/app/src/main/res/values/strings.xml").write_text(
+              '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+              f'    <string name="app_name">{escape(name)}</string>\n'
+              '</resources>\n', encoding="utf-8")
+
+          extra_permissions = ""
+          if enable_media:
+              extra_permissions = (
+                  '    <uses-permission android:name="android.permission.CAMERA" />\n'
+                  '    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n'
+                  '    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n'
+                  '    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n'
+                  '    <uses-feature android:name="android.hardware.camera" android:required="false" />\n'
+                  '    <uses-feature android:name="android.hardware.microphone" android:required="false" />\n'
+              )
+
+          manifest = f"""<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+          {extra_permissions}    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+                  android:maxSdkVersion="28" />
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:usesCleartextTraffic="true"
+                  android:hardwareAccelerated="true"
+                  android:theme="@style/AppTheme">
+                  <activity
+                      android:name="com.web2apk.app.MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          """
+          Path("web2apk-project/app/src/main/AndroidManifest.xml").write_text(
+              manifest, encoding="utf-8")
+
+          themes = {"ungu": ("6C5CE7", "00CEC9", "FFFFFF"), "laut": ("0F2027", "2C5364", "FFFFFF"), "langit": ("2193B0", "6DD5ED", "FFFFFF"), "senja": ("FF512F", "DD2476", "FFFFFF"), "jingga": ("F12711", "F5AF19", "FFFFFF"), "hutan": ("134E5E", "71B280", "FFFFFF"), "neon": ("000000", "0B3D20", "39FF14"), "merah": ("8E0E00", "1F1C18", "FFFFFF"), "pink": ("EC008C", "FC6767", "FFFFFF"), "galaksi": ("0F0C29", "302B63", "FFFFFF"), "emas": ("141414", "2B2B2B", "FFD700"), "hitam": ("000000", "000000", "FFFFFF"), "putih": ("FFFFFF", "FFFFFF", "222222"), "pastel": ("FFDEE9", "B5FFFC", "333333"), "abu": ("232526", "414345", "FFFFFF"), "cyber": ("12002F", "FF0080", "00F0FF"), "samudra": ("000046", "1CB5E0", "FFFFFF"), "lavender": ("834D9B", "D04ED6", "FFFFFF"), "kopi": ("3E2723", "8D6E63", "FFF8E1"), "mint": ("A8FF78", "78FFD6", "14452F"), "sakura": ("FBD3E9", "BB377D", "FFFFFF"), "lemon": ("F7FF00", "DB36A4", "1A1A1A"), "malam": ("000428", "004E92", "FFFFFF"), "aurora": ("00C9FF", "92FE9D", "062C30"), "darah": ("000000", "8B0000", "FFFFFF"), "royal": ("141E30", "243B55", "FFD700"), "coklat": ("C79081", "DFA579", "3B2416"), "matrix": ("000000", "000000", "00FF41"), "pelangi": ("FC466B", "3F5EFB", "FFFFFF"), "tosca": ("11998E", "38EF7D", "FFFFFF")}
+          frag = os.environ.get("ICON_URL", "").partition("#splash=")[2]
+          parts = (frag.split("-") + ["", "", ""])[:3]
+          c1, c2, fg = themes.get(parts[0], themes["ungu"])
+          anim = parts[1] if parts[1] in ['diam', 'denyut', 'zoom', 'fade', 'putar', 'naik', 'pantul', 'flip', 'detak', 'goyang', 'jatuh', 'geser'] else "diam"
+          loader = parts[2] if parts[2] in ['bulat', 'garis', 'teks', 'kosong', 'besar'] else "bulat"
+          java_url = json.dumps(url)
+          java = r"""package com.web2apk.app;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.DownloadManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.graphics.PorterDuff;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.ConnectivityManager;
+          import android.net.Network;
+          import android.net.NetworkCapabilities;
+          import android.net.NetworkInfo;
+          import android.net.NetworkRequest;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.Window;
+          import android.view.WindowManager;
+          import android.webkit.CookieManager;
+          import android.webkit.GeolocationPermissions;
+          import android.webkit.JavascriptInterface;
+          import android.util.Base64;
+          import android.content.ContentValues;
+          import android.provider.MediaStore;
+          import android.os.Build;
+          import java.io.OutputStream;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import android.webkit.DownloadListener;
+          import android.webkit.PermissionRequest;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceError;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.webkit.URLUtil;
+          import android.widget.Button;
+          import android.widget.FrameLayout;
+          import android.widget.ImageView;
+          import android.widget.LinearLayout;
+          import android.widget.ProgressBar;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class MainActivity extends Activity {
+              private WebView webView;
+              private FrameLayout rootLayout;
+              private LinearLayout splashLayout;
+              private LinearLayout offlineLayout;
+              private ValueCallback<Uri[]> filePathCallback;
+              private PermissionRequest pendingPermissionRequest;
+              private boolean splashHidden = false;
+              private long splashStartTime = 0L;
+              private long lastBackPressTime = 0L;
+              private ConnectivityManager.NetworkCallback networkCallback;
+              private final Handler mainHandler = new Handler(Looper.getMainLooper());
+              private static final int FILE_CHOOSER_REQUEST = 1001;
+              private static final int MEDIA_PERMISSION_REQUEST = 2001;
+              private static final long MIN_SPLASH_MS = 1200;
+              private static final long BACK_PRESS_EXIT_INTERVAL_MS = 2000;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  requestWindowFeature(Window.FEATURE_NO_TITLE);
+                  getWindow().setFlags(
+                      WindowManager.LayoutParams.FLAG_FULLSCREEN,
+                      WindowManager.LayoutParams.FLAG_FULLSCREEN
+                  );
+
+                  rootLayout = new FrameLayout(this);
+                  setContentView(rootLayout);
+
+                  webView = new WebView(this);
+                  rootLayout.addView(webView, new FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  buildSplashLayout();
+                  buildOfflineLayout();
+                  rootLayout.addView(splashLayout, new FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                  rootLayout.addView(offlineLayout, new FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                  offlineLayout.setVisibility(View.GONE);
+
+                  WebSettings settings = webView.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setAllowFileAccess(true);
+                  settings.setAllowContentAccess(true);
+                  settings.setLoadWithOverviewMode(true);
+                  settings.setUseWideViewPort(true);
+                  settings.setSupportZoom(true);
+                  settings.setBuiltInZoomControls(true);
+                  settings.setDisplayZoomControls(false);
+                  settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+                  settings.setMixedContentMode(__MIXED_CONTENT_MODE__);
+                  settings.setGeolocationEnabled(true);
+                  settings.setMediaPlaybackRequiresUserGesture(false);
+
+                  CookieManager cookieManager = CookieManager.getInstance();
+                  cookieManager.setAcceptCookie(true);
+                  cookieManager.setAcceptThirdPartyCookies(webView, true);
+                  webView.addJavascriptInterface(new BlobDownloadBridge(), "AndroidBlobDownloader");
+
+                  webView.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public boolean shouldOverrideUrlLoading(
+                          WebView view, WebResourceRequest request) {
+                          return false;
+                      }
+
+                      @Override
+                      public void onPageFinished(WebView view, String url) {
+                          super.onPageFinished(view, url);
+                          hideSplash();
+                          saveLogin();
+                      }
+
+                      @Override
+                      public void onReceivedError(
+                          WebView view, WebResourceRequest request, WebResourceError error) {
+                          super.onReceivedError(view, request, error);
+                          if (request.isForMainFrame()) {
+                              showOffline();
+                          }
+                      }
+
+                      @SuppressWarnings("deprecation")
+                      @Override
+                      public void onReceivedError(
+                          WebView view, int errorCode, String description, String failingUrl) {
+                          super.onReceivedError(view, errorCode, description, failingUrl);
+                          showOffline();
+                      }
+                  });
+
+                  // Membuka pemilih file Android untuk input file HTML (foto profil, dll.),
+                  // mengizinkan lokasi web (jika diminta), dan kamera/mic jika diaktifkan saat build.
+                  webView.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onShowFileChooser(
+                          WebView view,
+                          ValueCallback<Uri[]> callback,
+                          FileChooserParams params) {
+                          if (filePathCallback != null) {
+                              filePathCallback.onReceiveValue(null);
+                          }
+                          filePathCallback = callback;
+                          try {
+                              Intent intent = params.createIntent();
+                              startActivityForResult(intent, FILE_CHOOSER_REQUEST);
+                              return true;
+                          } catch (Exception e) {
+                              filePathCallback = null;
+                              Toast.makeText(
+                                  MainActivity.this,
+                                  "Tidak dapat membuka pemilih file",
+                                  Toast.LENGTH_SHORT
+                              ).show();
+                              return false;
+                          }
+                      }
+
+                      @Override
+                      public void onGeolocationPermissionsShowPrompt(
+                          String origin, GeolocationPermissions.Callback callback) {
+                          callback.invoke(origin, true, false);
+                      }
+
+                      @Override
+                      public void onPermissionRequest(final PermissionRequest request) {
+                          boolean needsCamera = false;
+                          boolean needsMic = false;
+                          for (String res : request.getResources()) {
+                              if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) needsCamera = true;
+                              if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) needsMic = true;
+                          }
+                          boolean cameraOk = !needsCamera || ContextCompat.checkSelfPermission(
+                              MainActivity.this, Manifest.permission.CAMERA)
+                              == PackageManager.PERMISSION_GRANTED;
+                          boolean micOk = !needsMic || ContextCompat.checkSelfPermission(
+                              MainActivity.this, Manifest.permission.RECORD_AUDIO)
+                              == PackageManager.PERMISSION_GRANTED;
+
+                          if (cameraOk && micOk) {
+                              request.grant(request.getResources());
+                              return;
+                          }
+                          pendingPermissionRequest = request;
+                          List<String> perms = new ArrayList<>();
+                          if (needsCamera && !cameraOk) perms.add(Manifest.permission.CAMERA);
+                          if (needsMic && !micOk) perms.add(Manifest.permission.RECORD_AUDIO);
+                          if (perms.isEmpty()) {
+                              request.deny();
+                              pendingPermissionRequest = null;
+                              return;
+                          }
+                          ActivityCompat.requestPermissions(
+                              MainActivity.this, perms.toArray(new String[0]), MEDIA_PERMISSION_REQUEST);
+                      }
+                  });
+
+                  // Download HTTP/HTTPS disimpan ke folder Download Android.
+                  webView.setDownloadListener(new DownloadListener() {
+                      @Override
+                      public void onDownloadStart(
+                          String url,
+                          String userAgent,
+                          String contentDisposition,
+                          String mimeType,
+                          long contentLength) {
+                          try {
+                              // DownloadManager tidak menerima blob: URL.
+                              if (url != null && url.startsWith("blob:")) {
+                                  String type = (mimeType == null || mimeType.isEmpty())
+                                      ? "image/png" : mimeType;
+                                  String ext = type.contains("jpeg") || type.contains("jpg")
+                                      ? ".jpg" : type.contains("webp") ? ".webp"
+                                      : type.contains("pdf") ? ".pdf" : ".png";
+                                  String filename = "DIGITECID_" +
+                                      System.currentTimeMillis() + ext;
+                                  String script =
+                                      "(function(){var u=" + org.json.JSONObject.quote(url) +
+                                      ";var n=" + org.json.JSONObject.quote(filename) +
+                                      ";fetch(u).then(function(r){return r.blob();})" +
+                                      ".then(function(b){var fr=new FileReader();" +
+                                      "fr.onloadend=function(){var x=String(fr.result).split(',');" +
+                                      "AndroidBlobDownloader.saveBase64(x[1],n,b.type||" +
+                                      org.json.JSONObject.quote(type) + ");};" +
+                                      "fr.readAsDataURL(b);})" +
+                                      ".catch(function(e){AndroidBlobDownloader.reportError(String(e));});})();";
+                                  webView.evaluateJavascript(script, null);
+                                  Toast.makeText(
+                                      MainActivity.this,
+                                      "Menyiapkan file untuk disimpan...",
+                                      Toast.LENGTH_SHORT
+                                  ).show();
+                                  return;
+                              }
+
+                              DownloadManager.Request request =
+                                  new DownloadManager.Request(Uri.parse(url));
+                              request.setMimeType(mimeType);
+                              String filename = URLUtil.guessFileName(
+                                  url, contentDisposition, mimeType);
+                              request.setTitle(filename);
+                              request.setDescription("Mengunduh file...");
+                              request.setNotificationVisibility(
+                                  DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+
+                              String cookies = CookieManager.getInstance().getCookie(url);
+                              if (cookies != null && !cookies.isEmpty()) {
+                                  request.addRequestHeader("Cookie", cookies);
+                              }
+                              if (userAgent != null) {
+                                  request.addRequestHeader("User-Agent", userAgent);
+                              }
+                              request.setDestinationInExternalPublicDir(
+                                  Environment.DIRECTORY_DOWNLOADS, filename);
+
+                              DownloadManager manager = (DownloadManager)
+                                  getSystemService(Context.DOWNLOAD_SERVICE);
+                              if (manager == null) {
+                                  throw new IllegalStateException("Download Manager tidak tersedia");
+                              }
+                              manager.enqueue(request);
+                              Toast.makeText(
+                                  MainActivity.this,
+                                  "Download dimulai. Periksa folder Download.",
+                                  Toast.LENGTH_LONG
+                              ).show();
+                          } catch (Exception e) {
+                              Toast.makeText(
+                                  MainActivity.this,
+                                  "Download gagal: " + e.getMessage(),
+                                  Toast.LENGTH_LONG
+                              ).show();
+                          }
+                      }
+                  });
+
+                  restoreLogin();
+                  loadWithConnectivityCheck();
+                  registerNetworkCallback();
+              }
+
+              // Simpan cookie login supaya tidak hilang saat aplikasi ditutup.
+              private void saveLogin() {
+                  CookieManager cm = CookieManager.getInstance();
+                  String c = cm.getCookie(__URL__);
+                  getSharedPreferences("login", Context.MODE_PRIVATE).edit()
+                      .putString("cookie", c == null ? "" : c).apply();
+                  cm.flush();
+              }
+
+              private void restoreLogin() {
+                  String saved = getSharedPreferences("login", Context.MODE_PRIVATE)
+                      .getString("cookie", "");
+                  if (saved.isEmpty()) return;
+                  CookieManager cm = CookieManager.getInstance();
+                  String current = cm.getCookie(__URL__);
+                  String have = "; " + (current == null ? "" : current);
+                  String secure = __URL__.startsWith("https") ? "; Secure" : "";
+                  for (String part : saved.split("; ")) {
+                      int eq = part.indexOf('=');
+                      if (eq < 1 || have.contains("; " + part.substring(0, eq + 1))) continue;
+                      cm.setCookie(__URL__, part + "; Path=/; Max-Age=2592000" + secure);
+                  }
+                  cm.flush();
+              }
+
+              @Override
+              protected void onPause() {
+                  saveLogin();
+                  super.onPause();
+              }
+
+              private void registerNetworkCallback() {
+                  ConnectivityManager cm =
+                      (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                  if (cm == null) return;
+                  NetworkRequest request = new NetworkRequest.Builder()
+                      .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                      .build();
+                  networkCallback = new ConnectivityManager.NetworkCallback() {
+                      @Override
+                      public void onAvailable(Network network) {
+                          runOnUiThread(() -> {
+                              if (offlineLayout.getVisibility() == View.VISIBLE) {
+                                  loadWithConnectivityCheck();
+                              }
+                          });
+                      }
+                  };
+                  try {
+                      cm.registerNetworkCallback(request, networkCallback);
+                  } catch (Exception e) {
+                      // Auto-retry koneksi tidak tersedia di beberapa device, tidak fatal.
+                      networkCallback = null;
+                  }
+              }
+
+              private void buildSplashLayout() {
+                  splashLayout = new LinearLayout(this);
+                  splashLayout.setOrientation(LinearLayout.VERTICAL);
+                  splashLayout.setGravity(Gravity.CENTER);
+
+                  GradientDrawable gradient = new GradientDrawable(
+                      GradientDrawable.Orientation.TL_BR,
+                      new int[]{Color.parseColor("#__C1__"), Color.parseColor("#__C2__")});
+                  splashLayout.setBackground(gradient);
+
+                  splashLayout.addView(new View(this), new LinearLayout.LayoutParams(-1, 0, 1f));
+                  ImageView icon = new ImageView(this);
+                  icon.setImageResource(getApplicationInfo().icon);
+                  LinearLayout.LayoutParams iconParams =
+                      new LinearLayout.LayoutParams(dp(96), dp(96));
+                  iconParams.bottomMargin = dp(24);
+                  splashLayout.addView(icon, iconParams);
+
+                  int fg = Color.parseColor("#__FG__");
+              String loader = "__LOADER__";
+              if (loader.equals("bulat") || loader.equals("garis") || loader.equals("besar")) {
+                  boolean bar = loader.equals("garis");
+                  ProgressBar progressBar = bar
+                      ? new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+                      : new ProgressBar(this);
+                  progressBar.setIndeterminate(true);
+                  progressBar.getIndeterminateDrawable().setColorFilter(fg, PorterDuff.Mode.SRC_IN);
+                  LinearLayout.LayoutParams progressParams =
+                      new LinearLayout.LayoutParams(dp(bar ? 160 : loader.equals("besar") ? 64 : 36), dp(bar ? 8 : loader.equals("besar") ? 64 : 36));
+                  progressParams.bottomMargin = dp(16);
+                  splashLayout.addView(progressBar, progressParams);
+              }
+              if (!loader.equals("kosong")) {
+                  TextView loadingText = new TextView(this);
+                  loadingText.setText("Memuat...");
+                  loadingText.setTextColor(fg);
+                  loadingText.setTextSize(14);
+                  loadingText.setGravity(Gravity.CENTER);
+                  splashLayout.addView(loadingText);
+              }
+              TextView foot = new TextView(this);
+              foot.setText("Powered by @digitecid_official\n\u00a9 2026-2027");
+              foot.setTextColor(fg);
+              foot.setTextSize(12);
+              foot.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
+              foot.setPadding(0, 0, 0, dp(48));
+              splashLayout.addView(foot, new LinearLayout.LayoutParams(-1, 0, 1f));
+              animateIcon(icon, "__ANIM__");
+          }
+
+          private void animateIcon(View icon, String type) {
+              android.view.animation.Animation a = null;
+              int self = android.view.animation.Animation.RELATIVE_TO_SELF;
+              if (type.equals("denyut")) {
+                  a = new android.view.animation.ScaleAnimation(1f, 1.15f, 1f, 1.15f, self, 0.5f, self, 0.5f);
+                  a.setRepeatMode(android.view.animation.Animation.REVERSE);
+                  a.setRepeatCount(android.view.animation.Animation.INFINITE);
+              } else if (type.equals("zoom")) {
+                  a = new android.view.animation.ScaleAnimation(0.2f, 1f, 0.2f, 1f, self, 0.5f, self, 0.5f);
+              } else if (type.equals("fade")) {
+                  a = new android.view.animation.AlphaAnimation(0f, 1f);
+              } else if (type.equals("putar")) {
+                  a = new android.view.animation.RotateAnimation(0f, 360f, self, 0.5f, self, 0.5f);
+                  a.setRepeatCount(android.view.animation.Animation.INFINITE);
+              } else if (type.equals("naik")) {
+                  a = new android.view.animation.TranslateAnimation(0, 0, dp(200), 0);
+              } else if (type.equals("pantul")) {
+                  a = new android.view.animation.TranslateAnimation(0, 0, -dp(160), 0);
+                  a.setInterpolator(new android.view.animation.BounceInterpolator());
+              } else if (type.equals("detak")) {
+                  a = new android.view.animation.ScaleAnimation(0.85f, 1.1f, 0.85f, 1.1f, self, 0.5f, self, 0.5f);
+                  a.setRepeatMode(android.view.animation.Animation.REVERSE);
+                  a.setRepeatCount(android.view.animation.Animation.INFINITE);
+              } else if (type.equals("goyang")) {
+                  a = new android.view.animation.RotateAnimation(-12f, 12f, self, 0.5f, self, 0.5f);
+                  a.setRepeatMode(android.view.animation.Animation.REVERSE);
+                  a.setRepeatCount(android.view.animation.Animation.INFINITE);
+              } else if (type.equals("jatuh")) {
+                  a = new android.view.animation.TranslateAnimation(0, 0, -dp(300), 0);
+              } else if (type.equals("geser")) {
+                  a = new android.view.animation.TranslateAnimation(-dp(250), 0, 0, 0);
+              } else if (type.equals("flip")) {
+                  icon.animate().rotationY(360f).setDuration(900).start();
+              }
+              if (a != null) {
+                  a.setDuration(type.equals("putar") ? 1200 : 700);
+                  icon.startAnimation(a);
+              }
+          }
+
+          private void buildOfflineLayout() {
+                  offlineLayout = new LinearLayout(this);
+                  offlineLayout.setOrientation(LinearLayout.VERTICAL);
+                  offlineLayout.setGravity(Gravity.CENTER);
+                  offlineLayout.setPadding(dp(32), dp(32), dp(32), dp(32));
+
+                  GradientDrawable gradient = new GradientDrawable(
+                      GradientDrawable.Orientation.TL_BR,
+                      new int[]{Color.parseColor("#2D3436"), Color.parseColor("#636E72")});
+                  offlineLayout.setBackground(gradient);
+
+                  TextView title = new TextView(this);
+                  title.setText("Tidak ada koneksi internet");
+                  title.setTextColor(Color.WHITE);
+                  title.setTextSize(16);
+                  title.setGravity(Gravity.CENTER);
+                  LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  titleParams.bottomMargin = dp(16);
+                  offlineLayout.addView(title, titleParams);
+
+                  Button retryButton = new Button(this);
+                  retryButton.setText("Coba Lagi");
+                  retryButton.setOnClickListener(v -> loadWithConnectivityCheck());
+                  offlineLayout.addView(retryButton);
+              }
+
+              private int dp(int value) {
+                  float density = getResources().getDisplayMetrics().density;
+                  return Math.round(value * density);
+              }
+
+              private void loadWithConnectivityCheck() {
+                  if (isNetworkAvailable()) {
+                      offlineLayout.setVisibility(View.GONE);
+                      showSplash();
+                      webView.loadUrl(__URL__);
+                  } else {
+                      showOffline();
+                  }
+              }
+
+              @SuppressWarnings("deprecation")
+              private boolean isNetworkAvailable() {
+                  ConnectivityManager cm =
+                      (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                  if (cm == null) return false;
+                  NetworkInfo info = cm.getActiveNetworkInfo();
+                  return info != null && info.isConnected();
+              }
+
+              private void showSplash() {
+              if (__NOSPLASH__) {
+                  splashHidden = true;
+                  splashLayout.setVisibility(View.GONE);
+                  return;
+              }
+                  splashHidden = false;
+                  splashStartTime = System.currentTimeMillis();
+                  splashLayout.animate().cancel();
+                  splashLayout.setAlpha(1f);
+                  splashLayout.setVisibility(View.VISIBLE);
+              }
+
+              private void hideSplash() {
+                  if (splashHidden) return;
+                  long elapsed = System.currentTimeMillis() - splashStartTime;
+                  long remaining = MIN_SPLASH_MS - elapsed;
+                  if (remaining > 0) {
+                      mainHandler.postDelayed(this::doHideSplash, remaining);
+                  } else {
+                      doHideSplash();
+                  }
+              }
+
+              private void doHideSplash() {
+                  if (splashHidden) return;
+                  splashHidden = true;
+                  splashLayout.animate()
+                      .alpha(0f)
+                      .setDuration(350)
+                      .withEndAction(() -> splashLayout.setVisibility(View.GONE))
+                      .start();
+              }
+
+              private void showOffline() {
+                  hideSplash();
+                  offlineLayout.setVisibility(View.VISIBLE);
+              }
+
+              public class BlobDownloadBridge {
+                  @JavascriptInterface
+                  public void saveBase64(String base64, String filename, String mimeType) {
+                      try {
+                          byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
+                          String safeName = (filename == null || filename.trim().isEmpty())
+                              ? "DIGITECID_" + System.currentTimeMillis() + ".png"
+                              : filename.replaceAll("[^a-zA-Z0-9._-]", "_");
+                          String type = (mimeType == null || mimeType.isEmpty())
+                              ? "application/octet-stream" : mimeType;
+
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                              ContentValues values = new ContentValues();
+                              values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                              values.put(MediaStore.Downloads.MIME_TYPE, type);
+                              values.put(MediaStore.Downloads.RELATIVE_PATH,
+                                  Environment.DIRECTORY_DOWNLOADS);
+                              values.put(MediaStore.Downloads.IS_PENDING, 1);
+                              Uri item = getContentResolver().insert(
+                                  MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                              if (item == null) throw new IOException("Gagal membuat file");
+
+                              try (OutputStream out = getContentResolver().openOutputStream(item)) {
+                                  if (out == null) throw new IOException("Gagal membuka file");
+                                  out.write(bytes);
+                              }
+                              ContentValues done = new ContentValues();
+                              done.put(MediaStore.Downloads.IS_PENDING, 0);
+                              getContentResolver().update(item, done, null, null);
+                          } else {
+                              File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                              if (dir == null) throw new IOException("Folder download tidak tersedia");
+                              if (!dir.exists()) dir.mkdirs();
+                              try (FileOutputStream out = new FileOutputStream(new File(dir, safeName))) {
+                                  out.write(bytes);
+                              }
+                          }
+
+                          runOnUiThread(() -> Toast.makeText(
+                              MainActivity.this,
+                              "Gambar berhasil disimpan ke folder Download.",
+                              Toast.LENGTH_LONG
+                          ).show());
+                      } catch (Exception e) {
+                          reportError(e.getMessage());
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void reportError(String message) {
+                      runOnUiThread(() -> Toast.makeText(
+                          MainActivity.this,
+                          "Gagal menyimpan: " + message,
+                          Toast.LENGTH_LONG
+                      ).show());
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(
+                  int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == FILE_CHOOSER_REQUEST) {
+                      if (filePathCallback == null) return;
+                      Uri[] results = null;
+                      if (resultCode == Activity.RESULT_OK && data != null) {
+                          Uri result = data.getData();
+                          if (result != null) {
+                              results = new Uri[]{result};
+                          } else if (data.getClipData() != null) {
+                              int count = data.getClipData().getItemCount();
+                              results = new Uri[count];
+                              for (int i = 0; i < count; i++) {
+                                  results[i] = data.getClipData().getItemAt(i).getUri();
+                              }
+                          }
+                      }
+                      filePathCallback.onReceiveValue(results);
+                      filePathCallback = null;
+                  }
+              }
+
+              @Override
+              public void onRequestPermissionsResult(
+                  int requestCode, String[] permissions, int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  if (requestCode == MEDIA_PERMISSION_REQUEST && pendingPermissionRequest != null) {
+                      boolean allGranted = grantResults.length > 0;
+                      for (int result : grantResults) {
+                          if (result != PackageManager.PERMISSION_GRANTED) {
+                              allGranted = false;
+                              break;
+                          }
+                      }
+                      if (allGranted) {
+                          pendingPermissionRequest.grant(pendingPermissionRequest.getResources());
+                      } else {
+                          pendingPermissionRequest.deny();
+                      }
+                      pendingPermissionRequest = null;
+                  }
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (webView != null && webView.canGoBack()) {
+                      webView.goBack();
+                      return;
+                  }
+                  long now = System.currentTimeMillis();
+                  if (now - lastBackPressTime < BACK_PRESS_EXIT_INTERVAL_MS) {
+                      super.onBackPressed();
+                  } else {
+                      lastBackPressTime = now;
+                      Toast.makeText(this, "Tekan sekali lagi untuk keluar", Toast.LENGTH_SHORT).show();
+                  }
+              }
+
+              @Override
+              protected void onDestroy() {
+                  if (filePathCallback != null) {
+                      filePathCallback.onReceiveValue(null);
+                      filePathCallback = null;
+                  }
+                  if (networkCallback != null) {
+                      ConnectivityManager cm =
+                          (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                      if (cm != null) {
+                          try {
+                              cm.unregisterNetworkCallback(networkCallback);
+                          } catch (Exception ignored) {
+                              // sudah tidak terdaftar, aman diabaikan
+                          }
+                      }
+                      networkCallback = null;
+                  }
+                  if (webView != null) {
+                      webView.destroy();
+                      webView = null;
+                  }
+                  super.onDestroy();
+              }
+          }
+          """
+          allow_mixed = os.environ.get("ALLOW_MIXED_CONTENT", "iya").strip().lower() == "iya"
+          mixed_content_mode = (
+              "WebSettings.MIXED_CONTENT_ALWAYS_ALLOW" if allow_mixed
+              else "WebSettings.MIXED_CONTENT_NEVER_ALLOW"
+          )
+          java = java.replace("__NOSPLASH__", "true" if parts[0] == "tanpa" else "false")
+          java = java.replace("__C1__", c1).replace("__C2__", c2).replace("__FG__", fg)
+          java = java.replace("__ANIM__", anim).replace("__LOADER__", loader)
+          java = java.replace("__URL__", java_url).replace(
+              "__MIXED_CONTENT_MODE__", mixed_content_mode)
+          Path("web2apk-project/app/src/main/java/com/web2apk/app/MainActivity.java").write_text(
+              java, encoding="utf-8")
+          PYGEN
+
+          cat > "$P/app/src/main/res/values/styles.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+                  <item name="android:statusBarColor">#6C5CE7</item>
+                  <item name="android:navigationBarColor">#6C5CE7</item>
+              </style>
+          </resources>
+          EOF
+          cat > "$P/app/src/main/res/values/colors.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="colorPrimary">#6C5CE7</color>
+              <color name="colorPrimaryDark">#5A4BD1</color>
+              <color name="colorAccent">#00CEC9</color>
+          </resources>
+          EOF
+
+      - name: Create Gradle Files
+        run: |
+          set -e
+          P=web2apk-project
+          cat > "$P/build.gradle" <<'EOF'
+          buildscript {
+              repositories { google(); mavenCentral() }
+              dependencies { classpath 'com.android.tools.build:gradle:8.2.0' }
+          }
+          EOF
+          cat > "$P/app/build.gradle" <<'EOF'
+          apply plugin: 'com.android.application'
+          android {
+              namespace System.getenv("PACKAGE_NAME")
+              compileSdk 34
+              defaultConfig {
+                  applicationId System.getenv("PACKAGE_NAME")
+                  minSdk 21
+                  targetSdk 34
+                  versionCode Integer.parseInt(System.getenv("GITHUB_RUN_NUMBER") ?: "1")
+                  versionName System.getenv("APP_VERSION_NAME") ?: "1.0"
+              }
+              signingConfigs {
+                  release {
+                      storeFile rootProject.file("release.jks")
+                      storePassword System.getenv("KS_PASS")
+                      keyAlias System.getenv("KS_ALIAS")
+                      keyPassword System.getenv("KS_PASS")
+                  }
+              }
+              splits {
+                  abi {
+                      enable = (System.getenv("APK_SPLIT_ABI") == "iya")
+                      reset()
+                      include "armeabi-v7a", "arm64-v8a", "x86_64"
+                      universalApk true
+                  }
+              }
+              buildTypes {
+                  debug { minifyEnabled false }
+                  release {
+                      minifyEnabled false
+                      signingConfig signingConfigs.release
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies {
+              implementation 'androidx.core:core:1.12.0'
+          }
+          EOF
+          cat > "$P/settings.gradle" <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.PREFER_PROJECT)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = 'Web2APK'
+          include ':app'
+          EOF
+          cat > "$P/gradle.properties" <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=512m
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
+
+      - name: Package name dan versi
+        env:
+          PACKAGE_NAME_USER: ${{ github.event.inputs.package_name }}
+          VERSION_CODE_USER: ${{ github.event.inputs.version_code }}
+        run: python3 .github/scripts/user_build.py project web2apk-project/app
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+          cache-read-only: false
+
+      - name: Generate Gradle Wrapper
+        run: |
+          set -e
+          cd web2apk-project
+          gradle wrapper --gradle-version 8.5 --distribution-type bin
+          chmod +x gradlew
+
+      - name: Copy Icons
+        run: |
+          set -e
+          RES="web2apk-project/app/src/main/res"
+          mkdir -p "$RES/drawable" "$RES/mipmap-anydpi-v26"
+          cp res/icon/android/icon-48.png "$RES/mipmap-mdpi/ic_launcher.png"
+          cp res/icon/android/icon-72.png "$RES/mipmap-hdpi/ic_launcher.png"
+          cp res/icon/android/icon-96.png "$RES/mipmap-xhdpi/ic_launcher.png"
+          cp res/icon/android/icon-144.png "$RES/mipmap-xxhdpi/ic_launcher.png"
+          cp res/icon/android/icon-192.png "$RES/mipmap-xxxhdpi/ic_launcher.png"
+
+          cp res/icon/android/adaptive_background.png "$RES/drawable/ic_launcher_background.png"
+          cp res/icon/android/adaptive_foreground.png "$RES/drawable/ic_launcher_foreground.png"
+          cat > "$RES/mipmap-anydpi-v26/ic_launcher.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_launcher_background"/>
+              <foreground android:drawable="@drawable/ic_launcher_foreground"/>
+          </adaptive-icon>
+          EOF
+
+      - name: Setup Signing Keystore (Persistent)
+        if: steps.secret_check.outputs.has_release_keystore == 'true'
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEYSTORE_ALIAS: ${{ secrets.RELEASE_KEYSTORE_ALIAS }}
+        run: |
+          set -e
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > web2apk-project/release.jks
+
+          if ! keytool -list -keystore web2apk-project/release.jks -storepass "$RELEASE_KEYSTORE_PASSWORD" >/dev/null 2>&1; then
+            echo "❌ Keystore dari secret RELEASE_KEYSTORE_BASE64 tidak valid, atau RELEASE_KEYSTORE_PASSWORD salah."
+            exit 1
+          fi
+
+          ALIAS="$RELEASE_KEYSTORE_ALIAS"
+          if [ -z "$ALIAS" ]; then ALIAS="web2apk"; fi
+
+          if ! keytool -list -keystore web2apk-project/release.jks -storepass "$RELEASE_KEYSTORE_PASSWORD" -alias "$ALIAS" >/dev/null 2>&1; then
+            echo "❌ Alias '$ALIAS' tidak ditemukan di keystore. Cek secret RELEASE_KEYSTORE_ALIAS."
+            exit 1
+          fi
+          echo "✅ Keystore & alias valid."
+
+          echo "KS_PASS=$RELEASE_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "KS_ALIAS=$ALIAS" >> "$GITHUB_ENV"
+          echo "✅ Memakai keystore signing permanen dari secret. APK bisa update tanpa uninstall selama nama app sama."
+
+      - name: Generate Temporary Signing Keystore (Fallback)
+        if: steps.secret_check.outputs.has_release_keystore == 'false'
+        run: |
+          set -e
+          KS_PASS="$(openssl rand -hex 16)"
+          echo "::add-mask::$KS_PASS"
+          echo "KS_PASS=$KS_PASS" >> "$GITHUB_ENV"
+          echo "KS_ALIAS=web2apk" >> "$GITHUB_ENV"
+          keytool -genkeypair \
+            -keystore web2apk-project/release.jks \
+            -alias web2apk -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$KS_PASS" -keypass "$KS_PASS" \
+            -dname "CN=Web2APK, O=Web2APK, C=ID"
+          echo "⚠️ Tidak ada secret RELEASE_KEYSTORE_BASE64/RELEASE_KEYSTORE_PASSWORD."
+          echo "⚠️ Signature APK ini sementara (tidak bisa update tanpa uninstall dulu)."
+          echo "⚠️ Tambahkan kedua secret itu di Settings > Secrets agar signature permanen."
+
+      - name: ⏳ Pasang Masa Aktif APK
+        env:
+          EXPIRY_DAYS: ${{ github.event.inputs.expiry_days || '0' }}
+          APP_DIR: web2apk-project/app
+        run: |
+          python3 - <<'PYEXPIRY'
+          import os, re, sys, time, datetime
+          from pathlib import Path
+
+          days_raw = os.environ.get("EXPIRY_DAYS", "0").strip() or "0"
+          if not re.fullmatch(r"\d{1,4}", days_raw) or int(days_raw) > 3650:
+              sys.exit(f"❌ expiry_days tidak valid: {days_raw}")
+          days = int(days_raw)
+          if days == 0:
+              print("♾️ Masa aktif: PERMANEN")
+              sys.exit(0)
+
+          expires_at = int(time.time() * 1000) + days * 86400000
+          main = Path(os.environ["APP_DIR"]) / "src/main"
+          manifest = main / "AndroidManifest.xml"
+          text = manifest.read_text(encoding="utf-8")
+          if "</application>" not in text:
+              sys.exit("❌ </application> tidak ditemukan, masa aktif tidak bisa dipasang.")
+
+          pkg = main / "java/com/buildbot/expiry"
+          pkg.mkdir(parents=True, exist_ok=True)
+
+          (pkg / "ExpiryGuard.java").write_text("""package com.buildbot.expiry;
+
+          import android.app.Activity;
+          import android.app.Application;
+          import android.content.ContentProvider;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+
+          public final class ExpiryGuard extends ContentProvider implements Application.ActivityLifecycleCallbacks {
+              private static final long EXPIRES_AT = __EXPIRES_AT__L;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private Activity current;
+              private final Runnable checker = new Runnable() {
+                  @Override public void run() {
+                      if (current == null) return;
+                      check(current);
+                      handler.postDelayed(this, 30000L);
+                  }
+              };
+
+              // Simpan waktu terbesar yang pernah terlihat supaya jam HP tidak bisa dimundurkan.
+              private static boolean isExpired(Context context) {
+                  SharedPreferences prefs = context.getSharedPreferences("bb_expiry", Context.MODE_PRIVATE);
+                  long last = prefs.getLong("last_seen", 0L);
+                  long now = Math.max(System.currentTimeMillis(), last);
+                  prefs.edit().putLong("last_seen", now).apply();
+                  return now >= EXPIRES_AT;
+              }
+
+              private void check(Activity activity) {
+                  if (activity instanceof ExpiredActivity || activity.isFinishing() || !isExpired(activity)) return;
+                  Intent intent = new Intent(activity, ExpiredActivity.class);
+                  intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                  activity.startActivity(intent);
+              }
+
+              @Override public boolean onCreate() {
+                  ((Application) getContext().getApplicationContext()).registerActivityLifecycleCallbacks(this);
+                  return true;
+              }
+
+              @Override public void onActivityCreated(Activity a, Bundle b) { check(a); }
+              @Override public void onActivityResumed(Activity a) {
+                  current = a;
+                  handler.removeCallbacks(checker);
+                  handler.post(checker);
+              }
+              @Override public void onActivityPaused(Activity a) {
+                  current = null;
+                  handler.removeCallbacks(checker);
+              }
+              @Override public void onActivityStarted(Activity a) { }
+              @Override public void onActivityStopped(Activity a) { }
+              @Override public void onActivitySaveInstanceState(Activity a, Bundle b) { }
+              @Override public void onActivityDestroyed(Activity a) { }
+
+              @Override public Cursor query(Uri u, String[] p, String s, String[] a, String o) { return null; }
+              @Override public String getType(Uri u) { return null; }
+              @Override public Uri insert(Uri u, ContentValues v) { return null; }
+              @Override public int delete(Uri u, String s, String[] a) { return 0; }
+              @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
+          }
+          """.replace("__EXPIRES_AT__", str(expires_at)), encoding="utf-8")
+
+          (pkg / "ExpiredActivity.java").write_text("""package com.buildbot.expiry;
+
+          import android.app.Activity;
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          public class ExpiredActivity extends Activity {
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setGravity(Gravity.CENTER);
+                  box.setBackgroundColor(Color.rgb(17, 24, 39));
+                  int pad = (int) (32 * getResources().getDisplayMetrics().density);
+                  box.setPadding(pad, pad, pad, pad);
+
+                  TextView title = new TextView(this);
+                  title.setText("\\u26D4 Masa Aktif Habis");
+                  title.setTextColor(Color.WHITE);
+                  title.setTextSize(24);
+                  title.setGravity(Gravity.CENTER);
+                  box.addView(title);
+
+                  TextView message = new TextView(this);
+                  message.setText("Masa aktif aplikasi ini sudah berakhir.\\nHubungi pembuat aplikasi untuk memperpanjang.");
+                  message.setTextColor(Color.LTGRAY);
+                  message.setTextSize(16);
+                  message.setGravity(Gravity.CENTER);
+                  message.setPadding(0, pad / 2, 0, pad);
+                  box.addView(message);
+
+                  Button close = new Button(this);
+                  close.setText("Tutup");
+                  close.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { finishAndRemoveTask(); }
+                  });
+                  box.addView(close);
+                  setContentView(box);
+              }
+
+              @Override public void onBackPressed() { finishAndRemoveTask(); }
+          }
+          """, encoding="utf-8")
+
+          entries = """        <provider
+                      android:name="com.buildbot.expiry.ExpiryGuard"
+                      android:authorities="${applicationId}.buildbotexpiry"
+                      android:exported="false" />
+                  <activity
+                      android:name="com.buildbot.expiry.ExpiredActivity"
+                      android:exported="false"
+                      android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+          """
+          i = text.rfind("</application>")
+          manifest.write_text(text[:i] + entries + "    " + text[i:], encoding="utf-8")
+          end = datetime.datetime.fromtimestamp(expires_at / 1000, datetime.timezone(datetime.timedelta(hours=7)))
+          print(f"⏳ Masa aktif {days} hari, habis {end:%d-%m-%Y %H:%M} WIB")
+          PYEXPIRY
+
+      - name: Mode Offline (simpan web ke dalam APK)
+        if: github.event.inputs.net_mode == 'offline'
+        run: |
+          python3 - <<'PYOFF'
+          import os, re, sys, json, subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit, unquote, quote
+
+          url = os.environ["WEB_URL"].strip()
+          final = subprocess.run(["curl", "-Ls", "--max-time", "60", "-o", "/dev/null", "-w", "%{url_effective}", url],
+                                 capture_output=True, text=True).stdout or url
+          app = Path("web2apk-project/app")
+          assets = app / "src/main/assets"
+          assets.mkdir(parents=True, exist_ok=True)
+          try:
+              subprocess.run(["wget", "--recursive", "--level=3", "--page-requisites", "--convert-links",
+                              "--adjust-extension", "--no-host-directories", "--quota=100m", "--timeout=30",
+                              "--tries=2", "-P", str(assets), final], timeout=600)
+          except subprocess.TimeoutExpired:
+              sys.exit("Website terlalu besar untuk mode offline")
+
+          p = unquote(urlsplit(final).path).lstrip("/")
+          if p == "" or p.endswith("/"):
+              cands = [p + "index.html"]
+          else:
+              cands = [p, p + ".html", p + "/index.html"]
+          start = next((c for c in cands if (assets / c).is_file() and c.endswith((".html", ".htm"))), None)
+          if not start:
+              sys.exit("Halaman utama gagal disalin, mode offline tidak bisa dipakai untuk web ini")
+
+          def sub(f, old, new):
+              s = f.read_text(encoding="utf-8")
+              if old not in s:
+                  sys.exit("Patch offline gagal: " + old)
+              f.write_text(s.replace(old, new, 1), encoding="utf-8")
+
+          java = app / "src/main/java/com/web2apk/app/MainActivity.java"
+          s = java.read_text(encoding="utf-8")
+          local = "https://appassets.androidplatform.net/" + quote(start)
+          s, n = re.subn(r'webView\.loadUrl\(".*?"\);', lambda m: "webView.loadUrl(%s);" % json.dumps(local), s)
+          if n != 1:
+              sys.exit("Patch offline gagal: loadUrl")
+          java.write_text(s, encoding="utf-8")
+          sub(java, "webView.setWebViewClient(new WebViewClient() {", """webView.setWebViewClient(new WebViewClient() {
+                      private final androidx.webkit.WebViewAssetLoader assetLoader =
+                          new androidx.webkit.WebViewAssetLoader.Builder()
+                              .addPathHandler("/", new androidx.webkit.WebViewAssetLoader.AssetsPathHandler(MainActivity.this))
+                              .build();
+
+                      @Override
+                      public android.webkit.WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          return assetLoader.shouldInterceptRequest(r.getUrl());
+                      }
+          """)
+          sub(java, "private boolean isNetworkAvailable() {", "private boolean isNetworkAvailable() {\n        if (true) return true;")
+          gradle = app / "build.gradle"
+          sub(gradle, "implementation 'androidx.core:core:1.12.0'",
+              "implementation 'androidx.core:core:1.12.0'\n    implementation 'androidx.webkit:webkit:1.8.0'")
+          # Bawaan aapt membuang folder berawalan "_" (misalnya _next)
+          sub(gradle, "compileSdk 34", "compileSdk 34\n    aaptOptions { ignoreAssetsPattern '!.git:!.DS_Store:!thumbs.db:!*~' }")
+          print("Mode offline siap, halaman awal:", start)
+          PYOFF
+
+      - name: Build APK
+        run: |
+          set -o pipefail
+          cd web2apk-project
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon 2>&1 | tee /tmp/build.log
+
+      - name: Verify APK Signature
+        shell: bash
+        run: |
+          set -e
+          APK_DIR="web2apk-project/app/build/outputs/apk/release"
+          mapfile -t APK_FILES < <(find "$APK_DIR" -name "*.apk" -type f | sort)
+          if [ ${#APK_FILES[@]} -eq 0 ]; then
+            echo "APK release tidak ditemukan"; exit 1
+          fi
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          for apk in "${APK_FILES[@]}"; do
+            echo "Verifying: $apk"
+            "$SDK_DIR/build-tools/34.0.0/apksigner" verify --verbose "$apk"
+          done
+          printf '%s\n' "${APK_FILES[@]}" > /tmp/apk_files.txt
+          echo "APK_COUNT=${#APK_FILES[@]}" >> "$GITHUB_ENV"
+          echo "✅ ${#APK_FILES[@]} APK terverifikasi."
+
+      - name: Rename APK
+        shell: bash
+        run: |
+          set -e
+          CLEAN_NAME=$(printf '%s' "$APP_NAME" | sed 's/[^a-zA-Z0-9]/_/g' | cut -c1-40)
+          [ -z "$CLEAN_NAME" ] && CLEAN_NAME="app"
+          mkdir -p dist
+          while IFS= read -r apk; do
+            BASENAME=$(basename "$apk" .apk)
+            # app-release.apk -> universal; app-armeabi-v7a-release.apk -> armeabi-v7a; dst.
+            SUFFIX=$(echo "$BASENAME" | sed -E 's/^app-?//; s/-release$//')
+            if [ -z "$SUFFIX" ]; then SUFFIX="universal"; fi
+            cp "$apk" "dist/${CLEAN_NAME}_${SUFFIX}_web2apk.apk"
+          done < /tmp/apk_files.txt
+          ls -lh dist/
+
+      - name: Keystore user
+        env:
+          USER_SIGNING: ${{ github.event.inputs.user_signing }}
+          BOT_KS_SECRET: ${{ secrets.BOT_KS_SECRET }}
+        run: python3 .github/scripts/user_build.py sign dist
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Web2APK-build-${{ github.run_number }}
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Build Summary
+        run: |
+          echo "BUILD COMPLETE"
+          echo "Website: $WEB_URL"
+          echo "Package: $PACKAGE_NAME"
+          echo "Media permission (camera/mic/lokasi): $ENABLE_MEDIA_PERMISSION"
+          echo "Versi app: $APP_VERSION_NAME"
+          echo "Split APK per ABI: $APK_SPLIT_ABI"
+          echo "Mixed content (HTTP di HTTPS): $ALLOW_MIXED_CONTENT"
+          echo "Jumlah APK dihasilkan: $APK_COUNT"
+          if [ "${{ steps.secret_check.outputs.has_release_keystore }}" = "true" ]; then
+            echo "Signing: PERMANEN (dari secret)"
+          else
+            echo "Signing: SEMENTARA (tiap build beda, tidak bisa update tanpa uninstall)"
+          fi
+          ls -lh dist/
